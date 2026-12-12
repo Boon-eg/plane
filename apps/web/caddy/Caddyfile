@@ -13,7 +13,10 @@
 	rate_limit {
 		zone static {
 			key {client_ip}
-			events 300
+			# Fork change: upstream allows 300 a minute, which one cold page
+			# load exceeds (makeplane/plane#10341). Override with
+			# WEB_STATIC_RATE_LIMIT.
+			events {$WEB_STATIC_RATE_LIMIT:3000}
 			window 1m
 		}
 	}
