@@ -49,7 +49,9 @@ export interface World {
   repos: Map<number, Array<{ id: number; full_name: string; private: boolean }>>;
   projects: Array<{ id: string; name: string; identifier: string }>;
   /** Plane work items by readable id, e.g. "BOON-12". */
-  workItems: Map<string, { id: string; project: string }>;
+  workItems: Map<string, { id: string; project: string; state: string }>;
+  /** States of each Plane project, by project id. */
+  states: Map<string, Array<{ id: string; name: string; group: string }>>;
   /** Links on each Plane work item, by work item id. */
   links: Map<string, Array<{ id: string; url: string; title: string }>>;
   /** Raw pull requests as GitHub's REST API returns them, by repository full name. */
@@ -86,8 +88,21 @@ export function makeWorld(): World {
       { id: "p-2", name: "Ops", identifier: "OPS" },
     ],
     workItems: new Map([
-      ["BOON-12", { id: "wi-12", project: "p-1" }],
-      ["BOON-13", { id: "wi-13", project: "p-1" }],
+      ["BOON-12", { id: "wi-12", project: "p-1", state: "s-todo" }],
+      ["BOON-13", { id: "wi-13", project: "p-1", state: "s-todo" }],
+    ]),
+    states: new Map([
+      [
+        "p-1",
+        [
+          { id: "s-backlog", name: "Backlog", group: "backlog" },
+          { id: "s-todo", name: "Todo", group: "unstarted" },
+          { id: "s-progress", name: "In Progress", group: "started" },
+          { id: "s-done", name: "Done", group: "completed" },
+          { id: "s-cancelled", name: "Cancelled", group: "cancelled" },
+        ],
+      ],
+      ["p-2", [{ id: "o-open", name: "Open", group: "started" }]],
     ]),
     links: new Map(),
     pulls: new Map(),
@@ -118,7 +133,26 @@ export function makeFetch(world: World): FetchLike {
       let p: RegExpMatchArray | null;
       if ((p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/work-items\/([A-Za-z]+)-(\d+)\/$/))) {
         const item = world.workItems.get(`${p[1]!.toUpperCase()}-${p[2]}`);
-        return item ? json({ id: item.id, project: item.project, name: "A work item" }) : json({}, 404);
+        return item
+          ? json({ id: item.id, project: item.project, name: "A work item", state: item.state })
+          : json({}, 404);
+      }
+      if ((p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/states\/$/))) {
+        const states = world.states.get(p[1]!);
+        return states ? json({ results: states, next_page_results: false }) : json({}, 404);
+      }
+      if (
+        (p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/work-items\/([^/]+)\/$/)) &&
+        method === "PATCH"
+      ) {
+        const item = [...world.workItems.values()].find((w) => w.id === p![2] && w.project === p![1]);
+        if (!item) return json({}, 404);
+        const body = JSON.parse(String(init.body)) as { state: string };
+        if (!(world.states.get(item.project) ?? []).some((s) => s.id === body.state)) {
+          return json({ state: ["State is not valid please pass a valid state_id"] }, 400);
+        }
+        item.state = body.state;
+        return json({ id: item.id, state: item.state });
       }
       if (
         (p = url.pathname.match(

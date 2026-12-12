@@ -33,6 +33,15 @@ export interface PlaneWorkItem {
   id: string;
   projectId: string;
   name: string;
+  /** Id of the work item's current state. Empty if Plane did not say. */
+  stateId: string;
+}
+
+export interface PlaneState {
+  id: string;
+  name: string;
+  /** backlog, unstarted, started, completed, cancelled or triage. */
+  group: string;
 }
 
 export interface PlaneLink {
@@ -124,11 +133,45 @@ export class PlaneClient {
         `/work-items/${encodeURIComponent(projectIdentifier)}-${sequenceId}/`
       );
       const project = typeof r.project === "object" && r.project !== null ? r.project.id : r.project;
-      return { id: String(r.id), projectId: String(project ?? ""), name: String(r.name ?? "") };
+      const state = typeof r.state === "object" && r.state !== null ? r.state.id : r.state;
+      return {
+        id: String(r.id),
+        projectId: String(project ?? ""),
+        name: String(r.name ?? ""),
+        stateId: String(state ?? ""),
+      };
     } catch (error) {
       if (error instanceof PlaneError && error.status === 404) return null;
       throw error;
     }
+  }
+
+  // ---- States ------------------------------------------------------------
+  // Verified against Plane v1.5.1: apps/api/plane/api/urls/state.py, and
+  // serializers/issue.py, which accepts `state` on a work item PATCH only if
+  // the state belongs to the same project.
+
+  private readonly stateCache = new Map<string, { at: number; states: PlaneState[] }>();
+
+  /** A project's states. Cached briefly, because every pull request event needs them. */
+  async listStates(projectId: string, maxAgeMs = 60_000): Promise<PlaneState[]> {
+    const cached = this.stateCache.get(projectId);
+    if (cached && Date.now() - cached.at < maxAgeMs) return cached.states;
+    const body = await this.get<Page<Record<string, unknown>> | Array<Record<string, unknown>>>(
+      `/projects/${encodeURIComponent(projectId)}/states/?per_page=100`
+    );
+    const results = Array.isArray(body) ? body : (body.results ?? []);
+    const states = results.map((s) => ({ id: String(s.id), name: String(s.name), group: String(s.group ?? "") }));
+    this.stateCache.set(projectId, { at: Date.now(), states });
+    return states;
+  }
+
+  async setWorkItemState(projectId: string, workItemId: string, stateId: string): Promise<void> {
+    await this.request(
+      "PATCH",
+      `/projects/${encodeURIComponent(projectId)}/work-items/${encodeURIComponent(workItemId)}/`,
+      { state: stateId }
+    );
   }
 
   private linksPath(projectId: string, workItemId: string): string {

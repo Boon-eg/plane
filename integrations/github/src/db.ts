@@ -80,6 +80,13 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS state_rules (
+  repo_id          INTEGER NOT NULL,
+  pr_state         TEXT NOT NULL,
+  plane_state_id   TEXT NOT NULL,
+  plane_state_name TEXT NOT NULL,
+  PRIMARY KEY (repo_id, pr_state)
+);
 CREATE TABLE IF NOT EXISTS pull_requests (
   repo_id           INTEGER NOT NULL,
   number            INTEGER NOT NULL,
@@ -155,6 +162,9 @@ export interface Mapping {
   issueSync: boolean;
   status: MappingStatus;
 }
+
+/** Which Plane state a work item moves to when its pull request reaches a state. */
+export type StateRules = Partial<Record<string, { stateId: string; stateName: string }>>;
 
 export interface StoredPullRequest {
   repoId: number;
@@ -449,6 +459,13 @@ export class Store {
     issueSync: boolean;
   }): void {
     const ts = this.ts();
+    // Rules name states of one project; they mean nothing for another.
+    this.db
+      .prepare(
+        `DELETE FROM state_rules WHERE repo_id = ?
+           AND EXISTS (SELECT 1 FROM mappings WHERE repo_id = ? AND plane_project_id <> ?)`
+      )
+      .run(m.repoId, m.repoId, m.planeProjectId);
     this.db
       .prepare(
         `INSERT INTO mappings
@@ -479,7 +496,54 @@ export class Store {
   }
 
   deleteMapping(id: number): void {
+    this.db.prepare("DELETE FROM state_rules WHERE repo_id IN (SELECT repo_id FROM mappings WHERE id = ?)").run(id);
     this.db.prepare("DELETE FROM mappings WHERE id = ?").run(id);
+  }
+
+  // ---- State rules --------------------------------------------------------
+
+  getStateRules(repoId: number): StateRules {
+    const rows = this.db.prepare("SELECT * FROM state_rules WHERE repo_id = ?").all(repoId) as Row[];
+    const rules: StateRules = {};
+    for (const r of rows) {
+      rules[String(r.pr_state)] = { stateId: String(r.plane_state_id), stateName: String(r.plane_state_name) };
+    }
+    return rules;
+  }
+
+  /** Replaces a repository's rules. A pull request state left out means "do not move". */
+  setStateRules(repoId: number, rules: StateRules): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM state_rules WHERE repo_id = ?").run(repoId);
+      const insert = this.db.prepare(
+        "INSERT INTO state_rules (repo_id, pr_state, plane_state_id, plane_state_name) VALUES (?, ?, ?, ?)"
+      );
+      for (const [prState, rule] of Object.entries(rules)) {
+        if (rule) insert.run(repoId, prState, rule.stateId, rule.stateName);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * How many other pull requests that are still in progress (draft or open)
+   * link the same work item. Used so that merging one of two pull requests
+   * does not mark the work item as done.
+   */
+  countOtherActivePullRequests(planeIssueId: string, repoId: number, number: number): number {
+    const r = this.db
+      .prepare(
+        `SELECT count(*) AS n FROM pr_links l
+         JOIN pull_requests p ON p.repo_id = l.repo_id AND p.number = l.number
+         WHERE l.plane_issue_id = ? AND l.dismissed = 0 AND p.state IN ('draft', 'open')
+           AND NOT (l.repo_id = ? AND l.number = ?)`
+      )
+      .get(planeIssueId, repoId, number) as Row;
+    return Number(r.n);
   }
 
   /**

@@ -106,6 +106,7 @@ async function applyPullRequest(
     r.created ? `${r.created} linked` : "",
     r.updated ? `${r.updated} updated` : "",
     r.removed ? `${r.removed} removed` : "",
+    r.moved ? `${r.moved} moved` : "",
     r.unknown ? `${r.unknown} unknown work item` : "",
   ].filter(Boolean);
   return parts.length > 0 ? parts.join(", ") : "no work item named";

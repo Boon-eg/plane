@@ -13,11 +13,10 @@ integration.
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | 1. Connect and configure | Create the GitHub App, install it on an organization, link repositories to Plane projects, show connection health | Built; automated tests pass; not yet run against a real GitHub organization |
 | 2. Pull request linking  | Link a PR to the work item its branch, title or body names                                                        | Built; automated tests pass                                                 |
-| 3. State automation      | Move work items between states on PR events                                                                       | Not built                                                                   |
+| 3. State automation      | Move work items between states on PR events                                                                       | Built; automated tests pass                                                 |
 | 4. Issue sync            | Two-way sync of issues and comments                                                                               | Not built                                                                   |
 
-The "State rules" and "Issue sync" checkboxes on the settings page are stored now and take effect as stages 3 and 4
-are built.
+The "Issue sync" checkbox on the settings page is stored now and takes effect when stage 4 is built.
 
 ## Pull request linking
 
@@ -119,6 +118,25 @@ See `.env.example` for every variable. The important ones:
   the affected links and show why on the settings page.
 
 GitHub webhooks are switched off automatically when `PUBLIC_ORIGIN` is a localhost address.
+
+## State rules
+
+With "State rules" on for a repository, a work item moves to a Plane state you choose as its pull request progresses.
+Rules are set per repository on the settings page, one for each pull request state: draft opened, open and ready for
+review, merged, closed without merging. Each can be "Do not move".
+
+- **Nothing moves until you save the rules.** The form suggests defaults (the project's first "started" state for draft
+  and open, its first "completed" state for merged) but they are only suggestions until saved.
+- **Rules fire on a change of pull request state**, and for a work item the pull request starts naming. They do not
+  fire on every edit, so a work item moved by hand is not pulled back by a later change to the description.
+- **A work item that is completed or cancelled is left alone.**
+- **Several pull requests for one work item:** the merged and closed rules wait until no other pull request naming it
+  is still draft or open.
+- **A rule whose state was deleted in Plane** moves nothing and is reported under Health.
+- **Linking a repository to a different project** discards its rules, since they named the old project's states.
+
+State changes appear in Plane as made by the user who owns `PLANE_API_TOKEN`, which is the reason to give the
+integration its own user.
 
 ## Webhooks during local development
 

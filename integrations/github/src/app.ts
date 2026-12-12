@@ -9,11 +9,11 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from "hono/cookie";
 
 import type { Config } from "./config.ts";
 import { randomToken, safeEqual } from "./crypto.ts";
-import type { Store } from "./db.ts";
+import type { StateRules, Store } from "./db.ts";
 import { buildManifest, type GithubClient } from "./github.ts";
-import type { PlaneClient, PlaneProject } from "./plane.ts";
+import type { PlaneClient, PlaneProject, PlaneState } from "./plane.ts";
 import { reconcile } from "./reconcile.ts";
-import { dashboardPage, loginPage, manifestHandoffPage } from "./views.ts";
+import { RULE_STATES, dashboardPage, loginPage, manifestHandoffPage } from "./views.ts";
 import { handleGithubWebhook } from "./webhooks.ts";
 
 export interface Deps {
@@ -166,6 +166,23 @@ export function createApp(deps: Deps): Hono<Env> {
         planeError = error instanceof Error ? error.message : String(error);
       }
     }
+    // States are only needed for repositories that have state rules switched on.
+    const mappings = store.listMappings();
+    const statesByProject: Record<string, PlaneState[]> = {};
+    const rulesByRepo: Record<number, StateRules> = {};
+    for (const m of mappings) {
+      if (!m.stateAutomation) continue;
+      // Present only once rules were saved, even if every choice was "Do not move".
+      if (store.getMeta(`state_rules_saved:${m.repoId}`) === "1") rulesByRepo[m.repoId] = store.getStateRules(m.repoId);
+      if (planeError || !plane.configured || statesByProject[m.planeProjectId]) continue;
+      try {
+        // One project at a time, to stay inside Plane's request limit.
+        // oxlint-disable-next-line no-await-in-loop
+        statesByProject[m.planeProjectId] = await plane.listStates(m.planeProjectId);
+      } catch {
+        // Shown on the page as "could not be loaded".
+      }
+    }
     return c.html(
       dashboardPage({
         base,
@@ -180,13 +197,15 @@ export function createApp(deps: Deps): Hono<Env> {
         defaultOrg: config.defaultGithubOrg,
         installations: store.listInstallations(),
         repositories: store.listRepositories(),
-        mappings: store.listMappings(),
+        mappings,
         webhooksEnabled: config.webhooksEnabled,
         lastGithubWebhookAt: store.lastDeliveryAt("github"),
         lastReconcileAt: store.getMeta("last_reconcile_at"),
         failures: store.recentFailures(),
         deliveries: store.recentDeliveries(),
         linkedPullRequests: store.recentLinkedPullRequests(),
+        statesByProject,
+        rulesByRepo,
       })
     );
   });
@@ -319,6 +338,8 @@ export function createApp(deps: Deps): Hono<Env> {
       return redirectTo(c, "/", "plane_error");
     }
     if (!project) return redirectTo(c, "/", "bad_input");
+    // Moving a repository to another project discards its state rules, which named the old project's states.
+    if (store.getMappingByRepo(repoId)?.planeProjectId !== project.id) store.setMeta(`state_rules_saved:${repoId}`, "");
     store.saveMapping({
       repoId,
       planeProjectId: project.id,
@@ -332,9 +353,36 @@ export function createApp(deps: Deps): Hono<Env> {
     return redirectTo(c, "/", "mapping_saved");
   });
 
+  app.post("/mappings/:id/rules", sameOrigin, requireSession, requireCsrf, async (c) => {
+    const mapping = store.listMappings().find((m) => m.id === Number(c.req.param("id")));
+    if (!mapping) return redirectTo(c, "/", "bad_input");
+    const form = await c.req.parseBody();
+    let states: PlaneState[];
+    try {
+      // Asked fresh, and state names come from Plane itself, never from the form.
+      states = await plane.listStates(mapping.planeProjectId, 0);
+    } catch (error) {
+      store.recordFailure("plane", error instanceof Error ? error.message : String(error));
+      return redirectTo(c, "/", "plane_error");
+    }
+    const rules: StateRules = {};
+    for (const { key } of RULE_STATES) {
+      const chosen = form[`rule_${key}`];
+      if (chosen === undefined || chosen === "") continue;
+      const state = states.find((s) => s.id === chosen);
+      if (!state) return redirectTo(c, "/", "bad_input");
+      rules[key] = { stateId: state.id, stateName: state.name };
+    }
+    store.setStateRules(mapping.repoId, rules);
+    store.setMeta(`state_rules_saved:${mapping.repoId}`, "1");
+    return redirectTo(c, "/", "rules_saved");
+  });
+
   app.post("/mappings/:id/delete", sameOrigin, requireSession, requireCsrf, (c) => {
     const id = Number(c.req.param("id"));
     if (!Number.isSafeInteger(id)) return redirectTo(c, "/", "bad_input");
+    const removed = store.listMappings().find((m) => m.id === id);
+    if (removed) store.setMeta(`state_rules_saved:${removed.repoId}`, "");
     store.deleteMapping(id);
     return redirectTo(c, "/", "mapping_removed");
   });

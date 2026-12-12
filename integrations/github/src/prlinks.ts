@@ -52,6 +52,8 @@ export interface SyncResult {
   created: number;
   updated: number;
   removed: number;
+  /** Work items moved to another state by a state rule. */
+  moved: number;
   /** References that name a work item which does not exist in the linked project. */
   unknown: number;
 }
@@ -79,7 +81,12 @@ export function syncPullRequest(
 }
 
 async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: GithubPullRequest): Promise<SyncResult> {
-  const result: SyncResult = { created: 0, updated: 0, removed: 0, unknown: 0 };
+  const result: SyncResult = { created: 0, updated: 0, removed: 0, moved: 0, unknown: 0 };
+  // State rules fire when the pull request changes state, and for a work item
+  // it starts naming. They do not fire on every edit, so a person who moves a
+  // work item by hand is not overruled the next time the description changes.
+  const stateChanged = store.getPullRequest(mapping.repoId, pr.number)?.state !== pr.state;
+  const toMove: Array<{ sequenceId: number; issueId: string }> = [];
   const wanted = extractReferences([pr.headRef, pr.title, pr.body], mapping.planeProjectIdentifier);
   const title = linkTitle(mapping.repoFullName, pr);
   const existing = store.listPrLinks(mapping.repoId, pr.number);
@@ -102,6 +109,7 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
       if (stillThere) {
         store.setPrLinkTitle(link.id, title);
         result.updated++;
+        if (stateChanged) toMove.push({ sequenceId, issueId: link.planeIssueId });
       } else {
         // Someone deleted the link in Plane. Respect that and do not recreate it.
         store.dismissPrLink(link.id);
@@ -139,6 +147,11 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
       planeLinkId,
       linkTitle: title,
     });
+    toMove.push({ sequenceId, issueId: item.id });
+  }
+
+  for (const target of toMove) {
+    if (await applyStateRule(store, plane, mapping, pr, target.sequenceId, target.issueId)) result.moved++;
   }
 
   // Recorded last: if anything above failed, the pull request still counts as
@@ -152,6 +165,56 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
     remoteUpdatedAt: pr.updatedAt,
   });
   return result;
+}
+
+/** State groups that mean a person considers the work item finished. */
+const FINISHED_GROUPS = new Set(["completed", "cancelled"]);
+
+/**
+ * Moves one work item according to the repository's rule for the pull
+ * request's state. Returns whether it moved. It deliberately does nothing when:
+ * - state rules are off, or there is no rule for this pull request state;
+ * - the pull request ended (merged or closed) but another pull request that
+ *   names the same work item is still in progress;
+ * - the work item is already finished (completed or cancelled), so work that
+ *   someone closed is never reopened or re-closed by a pull request;
+ * - the rule names a state that no longer exists in the project.
+ */
+async function applyStateRule(
+  store: Store,
+  plane: PlaneClient,
+  mapping: Mapping,
+  pr: GithubPullRequest,
+  sequenceId: number,
+  issueId: string
+): Promise<boolean> {
+  if (!mapping.stateAutomation) return false;
+  const rule = store.getStateRules(mapping.repoId)[pr.state];
+  if (!rule) return false;
+  if (
+    (pr.state === "merged" || pr.state === "closed") &&
+    store.countOtherActivePullRequests(issueId, mapping.repoId, pr.number) > 0
+  ) {
+    return false;
+  }
+
+  const states = await plane.listStates(mapping.planeProjectId);
+  const target = states.find((s) => s.id === rule.stateId);
+  if (!target) {
+    store.recordFailure(
+      "state-rules",
+      `${mapping.repoFullName}: the rule for ${pr.state} pull requests names the state "${rule.stateName}", which no longer exists in ${mapping.planeProjectName}. Choose another on the settings page.`
+    );
+    return false;
+  }
+
+  const item = await plane.getWorkItem(mapping.planeProjectIdentifier, sequenceId);
+  if (!item || item.id !== issueId || item.stateId === target.id) return false;
+  const current = states.find((s) => s.id === item.stateId);
+  if (current && FINISHED_GROUPS.has(current.group)) return false;
+
+  await plane.setWorkItemState(mapping.planeProjectId, issueId, target.id);
+  return true;
 }
 
 const MAX_PAGES = 3;

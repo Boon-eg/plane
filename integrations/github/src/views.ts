@@ -14,9 +14,10 @@ import type {
   LinkedPullRequestRow,
   Mapping,
   Repository,
+  StateRules,
   WebhookEventRow,
 } from "./db.ts";
-import type { PlaneProject } from "./plane.ts";
+import type { PlaneProject, PlaneState } from "./plane.ts";
 
 // Server-rendered pages. Every interpolated value goes through hono/html,
 // which escapes it. No secret is ever passed to a view.
@@ -71,6 +72,7 @@ const FLASH: Record<string, { text: string; bad?: boolean }> = {
   refreshed: { text: "Refreshed from GitHub and Plane." },
   refresh_failed: { text: "Refresh finished with errors. See recent failures below.", bad: true },
   mapping_saved: { text: "Mapping saved." },
+  rules_saved: { text: "State rules saved." },
   app_forgotten: {
     text: "The GitHub App was forgotten here. Delete it on GitHub too, then create a new one. Repository links are kept and resume once the new app is connected.",
   },
@@ -160,6 +162,24 @@ export interface DashboardData {
   failures: FailureRow[];
   deliveries: WebhookEventRow[];
   linkedPullRequests: LinkedPullRequestRow[];
+  /** States of each linked Plane project, by project id. Missing if Plane could not be asked. */
+  statesByProject: Record<string, PlaneState[]>;
+  /** Saved state rules, by repository id. */
+  rulesByRepo: Record<number, StateRules>;
+}
+
+/** Pull request states a rule can be set for, in the order they usually happen. */
+export const RULE_STATES: Array<{ key: string; label: string }> = [
+  { key: "draft", label: "Draft opened" },
+  { key: "open", label: "Open, ready for review" },
+  { key: "merged", label: "Merged" },
+  { key: "closed", label: "Closed without merging" },
+];
+
+/** What the form suggests before anything is saved. Nothing moves until it is saved. */
+function suggestedState(prState: string, states: PlaneState[]): string {
+  const group = prState === "merged" ? "completed" : prState === "closed" ? "" : "started";
+  return states.find((s) => s.group === group)?.id ?? "";
 }
 
 export function dashboardPage(d: DashboardData): Markup {
@@ -264,6 +284,62 @@ export function dashboardPage(d: DashboardData): Markup {
       <label><input type="checkbox" name="state_automation" ${!m || m.stateAutomation ? "checked" : ""} /> State rules</label>
       <label><input type="checkbox" name="issue_sync" ${m?.issueSync ? "checked" : ""} /> Issue sync</label>`;
 
+  const rulesRow = (m: Mapping) => {
+    const states = d.statesByProject[m.planeProjectId];
+    const saved = d.rulesByRepo[m.repoId];
+    const hasSaved = saved !== undefined;
+    return html`<tr>
+      <td></td>
+      <td colspan="4">
+        <details ${hasSaved ? "" : "open"}>
+          <summary>
+            State rules for ${m.repoFullName}
+            ${
+              hasSaved
+                ? html`<span class="tag ok">saved</span>`
+                : html`<span class="tag warn">not saved</span> nothing moves until you save`
+            }
+          </summary>
+          ${
+            !states
+              ? html`<p class="muted">Plane's states could not be loaded for this project.</p>`
+              : html`<form method="post" action="${d.base}/mappings/${m.id}/rules">
+                  ${csrfField}
+                  <table>
+                    <tr>
+                      <th>When a pull request is</th>
+                      <th>Move its work items to</th>
+                    </tr>
+                    ${RULE_STATES.map((rs) => {
+                      const selected = saved ? (saved[rs.key]?.stateId ?? "") : suggestedState(rs.key, states);
+                      return html`<tr>
+                        <td><label for="rule-${m.id}-${rs.key}">${rs.label}</label></td>
+                        <td>
+                          <select id="rule-${m.id}-${rs.key}" name="rule_${rs.key}">
+                            <option value="" ${selected === "" ? "selected" : ""}>Do not move</option>
+                            ${states.map(
+                              (s) =>
+                                html`<option value="${s.id}" ${s.id === selected ? "selected" : ""}>
+                                  ${s.name} (${s.group})
+                                </option>`
+                            )}
+                          </select>
+                        </td>
+                      </tr>`;
+                    })}
+                  </table>
+                  <p class="muted">
+                    A work item that is already completed or cancelled is left alone. When several pull requests name
+                    the same work item, the Merged and Closed rules wait until none of them is still open.
+                  </p>
+                  <button type="submit">Save state rules</button>
+                </form>`
+          }
+        </details>
+      </td>
+    </tr>`;
+  };
+
   const mappingSection = html`<section>
     <h2>4. Repositories and projects</h2>
     ${
@@ -302,7 +378,8 @@ export function dashboardPage(d: DashboardData): Markup {
                     <button type="submit">Remove</button>
                   </form>
                 </td>
-              </tr>`
+              </tr>
+              ${m.stateAutomation ? rulesRow(m) : html``}`
           )}
           ${unmapped.map(
             (r) =>
@@ -331,8 +408,9 @@ export function dashboardPage(d: DashboardData): Markup {
         <p class="muted" style="margin-top:12px">
           With PR linking on, a pull request that names a work item of the linked project in its branch, title or
           description (for example <code>${d.mappings[0]?.planeProjectIdentifier ?? "ABC"}-12</code>) is added to that
-          work item as a link, and the link's title follows the pull request's state. State rules and issue sync are
-          stored but not active yet.
+          work item as a link, and the link's title follows the pull request's state. With State rules on, the work
+          item also moves to the state you choose as the pull request progresses. Issue sync is stored but not active
+          yet.
         </p>`
     }
   </section>`;
