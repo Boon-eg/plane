@@ -25,6 +25,23 @@ export interface ReconcileResult {
  * all, so this is what notices a removed repository, a suspended or
  * uninstalled app, and a deleted Plane project.
  */
+export const SIGN_IN_READY = "github_signin_ready";
+
+/**
+ * GitHub sign-in asks GitHub whether the user owns the app's organization.
+ * GitHub only answers when the app is installed on that organization with the
+ * Members permission. Until that is seen, the setup secret stays usable, so a
+ * missing permission can never lock everyone out.
+ */
+export function noteSignInReadiness(
+  store: Store,
+  ownerLogin: string,
+  remote: { accountLogin: string; suspended: boolean; canReadMembers: boolean }
+): void {
+  if (remote.accountLogin.toLowerCase() !== ownerLogin.toLowerCase()) return;
+  store.setMeta(SIGN_IN_READY, !remote.suspended && remote.canReadMembers ? "1" : "0");
+}
+
 export async function reconcile(store: Store, github: GithubClient, plane: PlaneClient): Promise<ReconcileResult> {
   const errors: string[] = [];
   let githubOk = true;
@@ -43,6 +60,7 @@ export async function reconcile(store: Store, github: GithubClient, plane: Plane
         );
         // Shown on the settings page: issue sync cannot work without this.
         store.setMeta(`can_sync_issues:${inst.installationId}`, remote.canSyncIssues ? "1" : "0");
+        noteSignInReadiness(store, app.ownerLogin, remote);
         if (!remote.suspended) {
           const repos = await github.listInstallationRepos(app.appId, secrets.pem, inst.installationId);
           store.replaceInstallationRepositories(inst.installationId, repos);

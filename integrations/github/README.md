@@ -98,7 +98,7 @@ See `.env.example` for every variable. The important ones:
 | `PUBLIC_ORIGIN`        | Where users and GitHub reach the service. The GitHub App's redirect and webhook addresses are built from it and fixed when the app is created. |
 | `BASE_PATH`            | Path prefix, default `/integrations/github`. Must match the proxy route.                                                                       |
 | `ENCRYPTION_KEY`       | Encrypts the GitHub App's private key, client secret and webhook secret in the database. Losing it means recreating the app.                   |
-| `SETUP_SECRET`         | Signs you in to the settings page.                                                                                                             |
+| `SETUP_SECRET`         | Signs you in to the settings page until the GitHub App exists. After that, sign-in is through GitHub.                                          |
 | `PLANE_API_TOKEN`      | Token of the integration's Plane user.                                                                                                         |
 | `PLANE_WEBHOOK_SECRET` | Issue sync only. Secret of the webhook you create in Plane pointing at this service.                                                           |
 
@@ -215,13 +215,29 @@ pnpm typecheck
 
 The tests run the real routes against in-memory stand-ins for GitHub and Plane.
 
+## Signing in to the settings page
+
+- **Before a GitHub App exists**, the page is opened with `SETUP_SECRET`. That is the only way to start, because
+  GitHub sign-in needs the app.
+- **The app needs the organization permission "Members" (read-only)**, installed on the organization that owns it.
+  GitHub will not say who owns an organization without it. Apps created from now on ask for it; for an older app, add
+  it in the app's settings and approve the request on the installation. Until the service sees that permission, the
+  setup secret keeps working and the page shows "sign-in not secured", so a missing permission cannot lock you out.
+- **Once the app exists with that permission**, the setup secret is refused. Sign-in goes through GitHub and only **owners of the
+  organization that owns the app** get in. Members, outside collaborators and owners of other organizations are turned
+  away, and each refusal is listed under "Recent failures".
+- "Replace this app" removes the app, so the setup secret works again until the new app is created.
+- If GitHub sign-in is ever broken, set `ALLOW_SETUP_SECRET_LOGIN=1`, restart, sign in with the secret, fix it, and
+  remove the variable again.
+
+A session lasts 8 hours. Ownership is checked at sign-in, not again during the session.
+
 ## Before hosting it publicly
 
-- The settings page is protected by a single shared secret. Replace or supplement it with GitHub sign-in limited to
-  organization owners before putting it on the internet.
 - Create a separate GitHub App for the hosted address; the local app's addresses point at localhost.
 - Build the proxy image from this fork so the `/integrations/github/*` route exists, and set
   `GITHUB_INTEGRATION_UPSTREAM` to the service's internal address.
+- Leave `ALLOW_SETUP_SECRET_LOGIN` unset.
 
 ## Not in scope yet
 

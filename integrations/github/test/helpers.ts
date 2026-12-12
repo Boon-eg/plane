@@ -37,6 +37,8 @@ export function makeConfig(overrides: Record<string, string> = {}): Config {
     PLANE_WORKSPACE_SLUG: "boon",
     PLANE_API_TOKEN: PLANE_TOKEN,
     PLANE_WEBHOOK_SECRET,
+    // Most tests sign in with the setup secret after an app exists; the sign-in tests switch this off.
+    ALLOW_SETUP_SECRET_LOGIN: "1",
     GITHUB_ORG: "acme",
     ...overrides,
   });
@@ -47,7 +49,10 @@ export interface World {
   manifestCodes: Set<string>;
   oauthCodes: Map<string, string>; // code -> user token
   userInstallations: Map<string, number[]>; // user token -> installation ids
-  installations: Map<number, { login: string; selection: string; suspended: boolean; noIssues?: boolean }>;
+  installations: Map<
+    number,
+    { login: string; selection: string; suspended: boolean; noIssues?: boolean; noMembers?: boolean }
+  >;
   /** GitHub issues as the REST API returns them, by repository full name. */
   ghIssues: Map<string, Array<Record<string, any>>>;
   /** GitHub issue comments, by repository full name. */
@@ -55,6 +60,8 @@ export interface World {
   /** Comments on Plane work items, by work item id. */
   planeComments: Map<string, Array<{ id: string; comment_html: string; external_id: string }>>;
   nextId: number;
+  /** Organization role by "<user token>@<org>": admin, member, or pending (an unaccepted owner invitation). */
+  orgRoles: Map<string, "admin" | "member" | "pending">;
   repos: Map<number, Array<{ id: number; full_name: string; private: boolean }>>;
   projects: Array<{ id: string; name: string; identifier: string }>;
   /** Plane work items by readable id, e.g. "BOON-12". */
@@ -122,6 +129,7 @@ export function makeWorld(): World {
     ghComments: new Map(),
     planeComments: new Map(),
     nextId: 100,
+    orgRoles: new Map([["owner-token@acme", "admin"]]),
     nextLinkId: 1,
     planeDown: false,
     githubDown: false,
@@ -278,6 +286,12 @@ export function makeFetch(world: World): FetchLike {
       if (url.pathname === "/user") {
         return auth === "owner-token" ? json({ login: "octo-owner" }) : json({ login: "outsider" });
       }
+      if ((m = url.pathname.match(/^\/user\/memberships\/orgs\/([^/]+)$/))) {
+        const role = world.orgRoles.get(`${auth}@${m[1]}`);
+        return role
+          ? json({ state: role === "pending" ? "pending" : "active", role: role === "pending" ? "admin" : role })
+          : json({ message: "Not Found" }, 404);
+      }
       if (url.pathname === "/user/installations") {
         const ids = world.userInstallations.get(auth);
         if (!ids) return json({ message: "Bad credentials" }, 401);
@@ -291,9 +305,12 @@ export function makeFetch(world: World): FetchLike {
           account: { login: inst.login, type: "Organization" },
           repository_selection: inst.selection,
           suspended_at: inst.suspended ? "2026-01-01T00:00:00Z" : null,
-          permissions: inst.noIssues
-            ? { metadata: "read", pull_requests: "read" }
-            : { metadata: "read", pull_requests: "read", issues: "write" },
+          permissions: {
+            metadata: "read",
+            pull_requests: "read",
+            ...(inst.noIssues ? {} : { issues: "write" }),
+            ...(inst.noMembers ? {} : { members: "read" }),
+          },
           events: inst.noIssues ? ["pull_request"] : ["pull_request", "issues", "issue_comment"],
         });
       }

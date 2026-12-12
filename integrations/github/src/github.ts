@@ -42,6 +42,8 @@ export interface GithubInstallation {
   suspended: boolean;
   /** Whether the installation may read and write issues and is sent issue events. Needed for issue sync. */
   canSyncIssues: boolean;
+  /** Whether the installation may read organization membership. Needed for GitHub sign-in. */
+  canReadMembers: boolean;
 }
 
 export interface GithubIssue {
@@ -170,7 +172,8 @@ export function buildManifest(config: Config, org: string): Record<string, unkno
     public: false,
     // Issues is read and write because issue sync changes titles and states and
     // posts comments on GitHub. Pull requests stay read-only.
-    default_permissions: { metadata: "read", pull_requests: "read", issues: "write" },
+    // Members (read) lets sign-in to the settings page confirm that a user owns the organization.
+    default_permissions: { metadata: "read", pull_requests: "read", issues: "write", members: "read" },
   };
   // GitHub rejects a manifest whose webhook address is not reachable from the
   // internet (localhost), even an inactive one. Without webhooks the app is
@@ -297,6 +300,32 @@ export class GithubClient {
     return body.access_token;
   }
 
+  /**
+   * The signed-in user's role in an organization: "admin" for an owner,
+   * "member" otherwise, null when they are not an active member (or GitHub
+   * will not say). Anything but "admin" must be treated as no access.
+   */
+  async getOrgRole(userToken: string, org: string): Promise<"admin" | "member" | null> {
+    return (await this.getOrgMembership(userToken, org)).role;
+  }
+
+  /** As getOrgRole, plus why GitHub gave no answer, for the failure log. */
+  async getOrgMembership(userToken: string, org: string): Promise<{ role: "admin" | "member" | null; reason: string }> {
+    try {
+      const r = await this.api<{ state?: string; role?: string }>(
+        `/user/memberships/orgs/${encodeURIComponent(org)}`,
+        userToken
+      );
+      if (r.state !== "active") return { role: null, reason: `membership is ${r.state ?? "unknown"}` };
+      return { role: r.role === "admin" ? "admin" : "member", reason: `role is ${r.role ?? "unknown"}` };
+    } catch (error) {
+      if (error instanceof GithubError && (error.status === 403 || error.status === 404)) {
+        return { role: null, reason: error.message };
+      }
+      throw error;
+    }
+  }
+
   async getUserLogin(userToken: string): Promise<string> {
     const r = await this.api<{ login: string }>("/user", userToken);
     return r.login;
@@ -330,6 +359,7 @@ export class GithubClient {
       accountType: String(r.account?.type ?? ""),
       repositorySelection: String(r.repository_selection ?? ""),
       suspended: Boolean(r.suspended_at),
+      canReadMembers: r.permissions?.members === "read" || r.permissions?.members === "write",
       canSyncIssues:
         r.permissions?.issues === "write" &&
         Array.isArray(r.events) &&

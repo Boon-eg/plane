@@ -15,6 +15,8 @@ export interface Config {
   encryptionKey: Buffer;
   sessionSecret: string;
   setupSecret: string;
+  /** Break-glass: accept the setup secret even after a GitHub App exists. Off by default. */
+  allowSetupSecretLogin: boolean;
   planeBaseUrl: string;
   planeWorkspaceSlug: string;
   planeApiToken: string;
@@ -88,6 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     encryptionKey: Buffer.from(keyHex, "hex"),
     sessionSecret,
     setupSecret,
+    allowSetupSecretLogin: env.ALLOW_SETUP_SECRET_LOGIN?.trim() === "1",
     planeBaseUrl: (env.PLANE_BASE_URL?.trim() || "http://localhost").replace(/\/+$/, ""),
     planeWorkspaceSlug: required(env, "PLANE_WORKSPACE_SLUG"),
     planeApiToken: env.PLANE_API_TOKEN?.trim() ?? "",

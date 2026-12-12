@@ -13,7 +13,7 @@ import type { StateRules, Store } from "./db.ts";
 import { buildManifest, type GithubClient } from "./github.ts";
 import { sinceKey } from "./issuesync.ts";
 import type { PlaneClient, PlaneProject, PlaneState } from "./plane.ts";
-import { reconcile } from "./reconcile.ts";
+import { SIGN_IN_READY, noteSignInReadiness, reconcile } from "./reconcile.ts";
 import { RULE_STATES, dashboardPage, loginPage, manifestHandoffPage } from "./views.ts";
 import { handleGithubWebhook, handlePlaneWebhook } from "./webhooks.ts";
 
@@ -28,11 +28,16 @@ export interface Deps {
 interface Session {
   csrf: string;
   exp: number;
+  /** GitHub login of the signed-in owner. Absent for a setup-secret session. */
+  login?: string;
 }
 
 type Env = { Variables: { session: Session } };
 
 const COOKIE = "pgi_session";
+/** Ties a GitHub sign-in to the browser that started it. */
+const LOGIN_STATE_COOKIE = "pgi_login_state";
+const LOGIN_STATE_SECONDS = 10 * 60;
 const SESSION_SECONDS = 8 * 60 * 60;
 const STATE_SECONDS = 60 * 60; // GitHub allows one hour to finish the manifest flow.
 const ORG_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -139,24 +144,17 @@ export function createApp(deps: Deps): Hono<Env> {
     return c.json({ outcome: result.outcome }, result.status);
   });
 
-  app.get("/login", async (c) => {
-    if (await readSession(c)) return redirectTo(c, "/");
-    return c.html(loginPage(base, { msg: c.req.query("msg") }));
-  });
+  // The setup secret is for first-time setup only: creating the GitHub App.
+  // Once an app exists, sign-in goes through GitHub and is limited to owners
+  // of the app's organization, so a leaked secret no longer opens this page.
+  // "Exists" means usable for sign-in: installed on its organization with the
+  // Members permission (see noteSignInReadiness). Until then the secret still works.
+  const githubSignInReady = () => store.getApp() !== null && store.getMeta(SIGN_IN_READY) === "1";
+  const setupSecretAllowed = () => config.allowSetupSecretLogin || !githubSignInReady();
+  const loginOptions = () => ({ github: githubSignInReady(), setupSecret: setupSecretAllowed() });
 
-  app.post("/login", sameOrigin, async (c) => {
-    const cutoff = now().getTime() - 5 * 60 * 1000;
-    while (failedLogins.length > 0 && failedLogins[0]! < cutoff) failedLogins.shift();
-    if (failedLogins.length >= 10) {
-      return c.html(loginPage(base, { error: "Too many failed attempts. Wait a few minutes and try again." }), 429);
-    }
-    const form = await c.req.parseBody();
-    const secret = typeof form.secret === "string" ? form.secret : "";
-    if (!safeEqual(secret, config.setupSecret)) {
-      failedLogins.push(now().getTime());
-      return c.html(loginPage(base, { error: "That setup secret is not correct." }), 401);
-    }
-    const session: Session = { csrf: randomToken(), exp: now().getTime() + SESSION_SECONDS * 1000 };
+  async function startSession(c: Context, login?: string) {
+    const session: Session = { csrf: randomToken(), exp: now().getTime() + SESSION_SECONDS * 1000, login };
     await setSignedCookie(c, COOKIE, JSON.stringify(session), config.sessionSecret, {
       path: base || "/",
       httpOnly: true,
@@ -165,6 +163,84 @@ export function createApp(deps: Deps): Hono<Env> {
       sameSite: "Lax",
       maxAge: SESSION_SECONDS,
     });
+  }
+
+  app.get("/login", async (c) => {
+    if (await readSession(c)) return redirectTo(c, "/");
+    return c.html(loginPage(base, { msg: c.req.query("msg"), ...loginOptions() }));
+  });
+
+  app.get("/login/github", async (c) => {
+    const ghApp = store.getApp();
+    if (!ghApp || !githubSignInReady()) return redirectTo(c, "/login");
+    const state = randomToken();
+    store.createState(state, "login", {}, LOGIN_STATE_SECONDS);
+    await setSignedCookie(c, LOGIN_STATE_COOKIE, state, config.sessionSecret, {
+      path: base || "/",
+      httpOnly: true,
+      secure,
+      sameSite: "Lax",
+      maxAge: LOGIN_STATE_SECONDS,
+    });
+    return c.redirect(github.authorizeUrl(ghApp.clientId, state), 303);
+  });
+
+  /** Second half of GitHub sign-in. The state was already consumed, so it works once. */
+  async function finishGithubLogin(c: Context, state: string, code: string) {
+    const ghApp = store.getApp();
+    const secrets = store.getAppSecrets();
+    const cookieState = await getSignedCookie(c, config.sessionSecret, LOGIN_STATE_COOKIE);
+    deleteCookie(c, LOGIN_STATE_COOKIE, { path: base || "/" });
+    // A callback in a browser that did not start this sign-in is refused.
+    if (!ghApp || !secrets || !code || !cookieState || !safeEqual(cookieState, state)) {
+      return redirectTo(c, "/login", "login_failed");
+    }
+    try {
+      const userToken = await github.exchangeOAuthCode(ghApp.clientId, secrets.clientSecret, code);
+      const login = await github.getUserLogin(userToken);
+      const { role, reason } = await github.getOrgMembership(userToken, ghApp.ownerLogin);
+      // An app owned by a personal account has no organization: only that account may sign in.
+      const isOwner = role === "admin" || (role === null && login.toLowerCase() === ghApp.ownerLogin.toLowerCase());
+      if (!isOwner) {
+        store.recordFailure(
+          "sign-in",
+          `${login} tried to sign in but is not an owner of ${ghApp.ownerLogin} (${reason})`
+        );
+        return redirectTo(c, "/login", "not_owner");
+      }
+      await startSession(c, login);
+      return redirectTo(c, "/");
+    } catch (error) {
+      store.recordFailure("sign-in", error instanceof Error ? error.message : String(error));
+      return redirectTo(c, "/login", "login_failed");
+    }
+  }
+
+  app.post("/login", sameOrigin, async (c) => {
+    if (!setupSecretAllowed()) {
+      return c.html(
+        loginPage(base, {
+          error: "Sign in with GitHub. The setup secret is only for first-time setup.",
+          ...loginOptions(),
+        }),
+        403
+      );
+    }
+    const cutoff = now().getTime() - 5 * 60 * 1000;
+    while (failedLogins.length > 0 && failedLogins[0]! < cutoff) failedLogins.shift();
+    if (failedLogins.length >= 10) {
+      return c.html(
+        loginPage(base, { error: "Too many failed attempts. Wait a few minutes and try again.", ...loginOptions() }),
+        429
+      );
+    }
+    const form = await c.req.parseBody();
+    const secret = typeof form.secret === "string" ? form.secret : "";
+    if (!safeEqual(secret, config.setupSecret)) {
+      failedLogins.push(now().getTime());
+      return c.html(loginPage(base, { error: "That setup secret is not correct.", ...loginOptions() }), 401);
+    }
+    await startSession(c);
     return redirectTo(c, "/");
   });
 
@@ -240,6 +316,8 @@ export function createApp(deps: Deps): Hono<Env> {
         planeWebhookConfigured: config.planeWebhookSecret !== "",
         lastPlaneWebhookAt: store.lastDeliveryAt("plane"),
         mirroredIssues: store.recentIssueLinks(),
+        githubSignInReady: githubSignInReady(),
+        signedInAs: c.get("session").login ?? null,
       })
     );
   });
@@ -288,6 +366,7 @@ export function createApp(deps: Deps): Hono<Env> {
   // organization owner can do that, in GitHub's own settings.
   app.post("/github/app/forget", sameOrigin, requireSession, requireCsrf, (c) => {
     store.forgetApp();
+    store.setMeta(SIGN_IN_READY, "");
     return redirectTo(c, "/", "app_forgotten");
   });
 
@@ -312,12 +391,19 @@ export function createApp(deps: Deps): Hono<Env> {
     return c.redirect(github.authorizeUrl(ghApp.clientId, state), 303);
   });
 
-  app.get("/github/oauth/callback", requireSession, async (c) => {
+  // GitHub has one callback address per app, so sign-in and installation
+  // checks both land here. The one-time state says which of the two this is.
+  app.get("/github/oauth/callback", async (c) => {
+    const code = c.req.query("code") ?? "";
+    const state = c.req.query("state") ?? "";
+    if (store.consumeState(state, "login")) return finishGithubLogin(c, state, code);
+
+    const session = await readSession(c);
+    if (!session) return redirectTo(c, "/login");
     const ghApp = store.getApp();
     const secrets = store.getAppSecrets();
     if (!ghApp || !secrets) return redirectTo(c, "/", "no_app");
-    const code = c.req.query("code") ?? "";
-    const pending = store.consumeState(c.req.query("state") ?? "", "oauth");
+    const pending = store.consumeState(state, "oauth");
     if (!code || !pending) return redirectTo(c, "/", "bad_state");
     const installationId = Number(pending.installationId);
     try {
@@ -337,6 +423,7 @@ export function createApp(deps: Deps): Hono<Env> {
         status: remote.suspended ? "suspended" : "active",
         verifiedByLogin: login,
       });
+      noteSignInReadiness(store, ghApp.ownerLogin, remote);
       if (!remote.suspended) {
         store.replaceInstallationRepositories(
           installationId,

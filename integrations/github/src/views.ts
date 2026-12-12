@@ -92,6 +92,11 @@ const FLASH: Record<string, { text: string; bad?: boolean }> = {
   bad_input: { text: "That request was not valid. Nothing was changed.", bad: true },
   plane_error: { text: "Plane could not be reached, so nothing was changed. See recent failures below.", bad: true },
   logged_out: { text: "Signed out." },
+  not_owner: {
+    text: "That GitHub account is not an owner of the organization that owns this integration's app, so it cannot open this page.",
+    bad: true,
+  },
+  login_failed: { text: "GitHub sign-in did not complete. Try again.", bad: true },
 };
 
 export function flash(code: string | undefined): Markup {
@@ -100,19 +105,40 @@ export function flash(code: string | undefined): Markup {
   return html`<div class="flash ${entry.bad ? "bad" : ""}" role="status">${entry.text}</div>`;
 }
 
-export function loginPage(base: string, opts: { error?: string; msg?: string }): Markup {
+export function loginPage(
+  base: string,
+  opts: { error?: string; msg?: string; github: boolean; setupSecret: boolean }
+): Markup {
   return layout(
     "Sign in · Plane GitHub integration",
     html`<h1>Plane GitHub integration</h1>
-      <p class="muted">Sign in with the setup secret from this service's environment.</p>
       ${flash(opts.msg)} ${opts.error ? html`<div class="flash bad" role="alert">${opts.error}</div>` : html``}
-      <section>
-        <form method="post" action="${base}/login" class="row">
-          <label for="secret">Setup secret</label>
-          <input id="secret" name="secret" type="password" autocomplete="current-password" required autofocus />
-          <button class="primary" type="submit">Sign in</button>
-        </form>
-      </section>`
+      ${
+        opts.github
+          ? html`<section>
+              <p>Owners of the GitHub organization that owns this integration's app can sign in.</p>
+              <a class="button primary" href="${base}/login/github">Sign in with GitHub</a>
+            </section>`
+          : html``
+      }
+      ${
+        opts.setupSecret
+          ? html`<section>
+              <p class="muted">
+                ${
+                  opts.github
+                    ? "Recovery sign-in is switched on (ALLOW_SETUP_SECRET_LOGIN). Switch it off when you are done."
+                    : "First-time setup: sign in with the setup secret from this service's environment. After the GitHub App is created, sign-in is through GitHub."
+                }
+              </p>
+              <form method="post" action="${base}/login" class="row">
+                <label for="secret">Setup secret</label>
+                <input id="secret" name="secret" type="password" autocomplete="current-password" required />
+                <button class="${opts.github ? "" : "primary"}" type="submit">Sign in</button>
+              </form>
+            </section>`
+          : html``
+      }`
   );
 }
 
@@ -172,6 +198,9 @@ export interface DashboardData {
   planeWebhookConfigured: boolean;
   lastPlaneWebhookAt: string | null;
   mirroredIssues: IssueLinkRow[];
+  /** False while the app cannot yet confirm organization owners, so the setup secret is still accepted. */
+  githubSignInReady: boolean;
+  signedInAs: string | null;
 }
 
 /** Pull request states a rule can be set for, in the order they usually happen. */
@@ -199,8 +228,12 @@ export function dashboardPage(d: DashboardData): Markup {
     <h2>1. Plane</h2>
     ${
       !d.planeConfigured
-        ? html`<p><span class="tag bad">not configured</span> Set <code>PLANE_API_TOKEN</code> in this service's
-          environment and restart it. Create the token in Plane under a dedicated user for this integration.</p>`
+        ? html`
+            <p>
+              <span class="tag bad">not configured</span> Set <code>PLANE_API_TOKEN</code> in this service's environment and restart
+              it. Create the token in Plane under a dedicated user for this integration.
+            </p>
+          `
         : d.planeError
           ? html`<p><span class="tag bad">unreachable</span> ${d.planeError}</p>`
           : html`<p>
@@ -219,6 +252,18 @@ export function dashboardPage(d: DashboardData): Markup {
             <a href="${d.app.htmlUrl}" rel="noreferrer">${d.app.name}</a>, owned by
             <strong>${d.app.ownerLogin}</strong>.
           </p>
+          ${
+            d.githubSignInReady
+              ? html`<p class="muted">
+                  This page opens with GitHub sign-in for owners of ${d.app.ownerLogin}${d.signedInAs ? html` (you are signed in as ${d.signedInAs})` : html``}.
+                </p>`
+              : html`<p>
+                  <span class="tag warn">sign-in not secured</span> This page still opens with the setup secret.
+                  GitHub sign-in for owners of ${d.app.ownerLogin} starts once the app is installed on
+                  ${d.app.ownerLogin} with the organization permission "Members" (read-only). Add it in the app's
+                  settings on GitHub, approve the request on the installation, then press "Refresh now".
+                </p>`
+          }
           <details>
             <summary>Replace this app</summary>
             <p class="muted">
@@ -246,10 +291,14 @@ export function dashboardPage(d: DashboardData): Markup {
     <h2>3. Connection</h2>
     ${
       !d.app
-        ? html`<p class="muted">Create the GitHub App first.</p>`
+        ? html`
+            <p class="muted">Create the GitHub App first.</p>
+          `
         : html`${
             activeInstallations.length === 0
-              ? html`<p>Not connected yet. On GitHub you choose the organization and which repositories to share.</p>`
+              ? html`
+                  <p>Not connected yet. On GitHub you choose the organization and which repositories to share.</p>
+                `
               : html`<table>
                 <tr>
                   <th>Account</th>
@@ -293,14 +342,22 @@ export function dashboardPage(d: DashboardData): Markup {
   const issueSyncRow = (m: Mapping) => {
     const info = d.issueSyncByRepo[m.repoId];
     const problems = [
-      info?.since ? null : html`Press <strong>Save</strong> on this repository to start it.`,
+      info?.since
+        ? null
+        : html`
+            Press <strong>Save</strong> on this repository to start it.
+          `,
       info?.githubAllows === false
-        ? html`The GitHub App lacks the Issues permission (read and write) or the Issues and Issue comment events. Add
-            them in the app's settings on GitHub and approve the request on the installation, or use "Replace this app".`
+        ? html`
+            The GitHub App lacks the Issues permission (read and write) or the Issues and Issue comment events. Add them in the
+            app's settings on GitHub and approve the request on the installation, or use "Replace this app".
+          `
         : null,
       d.planeWebhookConfigured
         ? null
-        : html`Changes made in Plane are not sent to GitHub until a Plane webhook is set up (<code>PLANE_WEBHOOK_SECRET</code>).`,
+        : html`
+            Changes made in Plane are not sent to GitHub until a Plane webhook is set up (<code>PLANE_WEBHOOK_SECRET</code>).
+          `,
     ].filter((p) => p !== null);
     return html`<tr>
       <td></td>
@@ -308,10 +365,16 @@ export function dashboardPage(d: DashboardData): Markup {
         Issue sync for ${m.repoFullName}
         ${
           !info?.since
-            ? html`<span class="tag warn">not started</span>`
+            ? html`
+                <span class="tag warn">not started</span>
+              `
             : problems.length > 0
-              ? html`<span class="tag warn">needs attention</span>`
-              : html`<span class="tag ok">running</span>`
+              ? html`
+                  <span class="tag warn">needs attention</span>
+                `
+              : html`
+                  <span class="tag ok">running</span>
+                `
         }
         ${info?.since ? html`<span class="muted">mirroring issues opened since ${when(info.since)}</span>` : html``}
         ${problems.length > 0 ? html`<ul>${problems.map((p) => html`<li>${p}</li>`)}</ul>` : html``}
@@ -331,13 +394,19 @@ export function dashboardPage(d: DashboardData): Markup {
             State rules for ${m.repoFullName}
             ${
               hasSaved
-                ? html`<span class="tag ok">saved</span>`
-                : html`<span class="tag warn">not saved</span> nothing moves until you save`
+                ? html`
+                    <span class="tag ok">saved</span>
+                  `
+                : html`
+                    <span class="tag warn">not saved</span> nothing moves until you save
+                  `
             }
           </summary>
           ${
             !states
-              ? html`<p class="muted">Plane's states could not be loaded for this project.</p>`
+              ? html`
+                  <p class="muted">Plane's states could not be loaded for this project.</p>
+                `
               : html`<form method="post" action="${d.base}/mappings/${m.id}/rules">
                   ${csrfField}
                   <table>
@@ -379,7 +448,9 @@ export function dashboardPage(d: DashboardData): Markup {
     <h2>4. Repositories and projects</h2>
     ${
       d.mappings.length === 0 && unmapped.length === 0
-        ? html`<p class="muted">No repositories have been shared with the integration yet.</p>`
+        ? html`
+            <p class="muted">No repositories have been shared with the integration yet.</p>
+          `
         : html`<table>
           <tr>
             <th>Repository</th>
@@ -403,7 +474,13 @@ export function dashboardPage(d: DashboardData): Markup {
                         </select>`
                         : html`<span>${m.planeProjectName} (${m.planeProjectIdentifier})</span>`
                     }
-                    ${features(m)} ${canMap && m.status !== "repo_revoked" ? html`<button type="submit">Save</button>` : html``}
+                    ${features(m)} ${
+                      canMap && m.status !== "repo_revoked"
+                        ? html`
+                            <button type="submit">Save</button>
+                          `
+                        : html``
+                    }
                   </form>
                 </td>
                 <td>${statusTag(m.status)}</td>
@@ -419,7 +496,13 @@ export function dashboardPage(d: DashboardData): Markup {
           ${unmapped.map(
             (r) =>
               html`<tr>
-                <td>${r.fullName}${r.private ? html` <span class="muted">(private)</span>` : html``}</td>
+                <td>${r.fullName}${
+                  r.private
+                    ? html`
+                        <span class="muted">(private)</span>
+                      `
+                    : html``
+                }</td>
                 <td colspan="2">
                   ${
                     canMap
@@ -432,7 +515,9 @@ export function dashboardPage(d: DashboardData): Markup {
                         ${features()}
                         <button class="primary" type="submit">Link</button>
                       </form>`
-                      : html`<span class="muted">Connect Plane to link this repository.</span>`
+                      : html`
+                          <span class="muted">Connect Plane to link this repository.</span>
+                        `
                   }
                 </td>
                 <td><span class="muted">not linked</span></td>
@@ -455,7 +540,9 @@ export function dashboardPage(d: DashboardData): Markup {
     <h2>Linked pull requests</h2>
     ${
       d.linkedPullRequests.length === 0
-        ? html`<p class="muted">No pull request has been linked to a work item yet.</p>`
+        ? html`
+            <p class="muted">No pull request has been linked to a work item yet.</p>
+          `
         : html`<table>
             <tr>
               <th>Pull request</th>
@@ -478,7 +565,9 @@ export function dashboardPage(d: DashboardData): Markup {
     <h2>Mirrored issues</h2>
     ${
       d.mirroredIssues.length === 0
-        ? html`<p class="muted">No GitHub issue is mirrored to a work item yet.</p>`
+        ? html`
+            <p class="muted">No GitHub issue is mirrored to a work item yet.</p>
+          `
         : html`<table>
             <tr>
               <th>GitHub issue</th>
@@ -508,8 +597,10 @@ export function dashboardPage(d: DashboardData): Markup {
           ${
             d.webhooksEnabled
               ? html`enabled, last received ${when(d.lastGithubWebhookAt)}`
-              : html`<span class="tag warn">off</span> This address is not reachable from the internet, so changes are picked
-                up by the periodic refresh instead.`
+              : html`
+                  <span class="tag warn">off</span> This address is not reachable from the internet, so changes are picked up by the
+                  periodic refresh instead.
+                `
           }
         </td>
       </tr>

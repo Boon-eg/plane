@@ -65,7 +65,12 @@ test("config: refuses weak or missing secrets", () => {
 
 test("manifest: least permissions (issues is the only write), URLs under the base path, no webhook on localhost", () => {
   const local = buildManifest(makeConfig(), "acme") as any;
-  assert.deepEqual(local.default_permissions, { metadata: "read", pull_requests: "read", issues: "write" });
+  assert.deepEqual(local.default_permissions, {
+    metadata: "read",
+    pull_requests: "read",
+    issues: "write",
+    members: "read",
+  });
   assert.equal(local.public, false);
   assert.equal(local.redirect_url, "http://localhost:3100/integrations/github/github/app/callback");
   assert.equal(local.setup_url, "http://localhost:3100/integrations/github/github/install/callback");
