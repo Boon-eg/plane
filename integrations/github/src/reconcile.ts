@@ -10,6 +10,7 @@
 import type { Store } from "./db.ts";
 import { GithubError, type GithubClient } from "./github.ts";
 import type { PlaneClient } from "./plane.ts";
+import { catchUpIssues } from "./issuesync.ts";
 import { catchUpPullRequests } from "./prlinks.ts";
 
 export interface ReconcileResult {
@@ -40,6 +41,8 @@ export async function reconcile(store: Store, github: GithubClient, plane: Plane
           remote.suspended ? "suspended" : "active",
           remote.repositorySelection
         );
+        // Shown on the settings page: issue sync cannot work without this.
+        store.setMeta(`can_sync_issues:${inst.installationId}`, remote.canSyncIssues ? "1" : "0");
         if (!remote.suspended) {
           const repos = await github.listInstallationRepos(app.appId, secrets.pem, inst.installationId);
           store.replaceInstallationRepositories(inst.installationId, repos);
@@ -82,7 +85,10 @@ export async function reconcile(store: Store, github: GithubClient, plane: Plane
 
   // Pull requests whose webhook was missed. Skipped during an outage on either
   // side, so a half-reachable setup does not produce half-made links.
-  if (githubOk && planeOk) errors.push(...(await catchUpPullRequests(store, github, plane)));
+  if (githubOk && planeOk) {
+    errors.push(...(await catchUpPullRequests(store, github, plane)));
+    errors.push(...(await catchUpIssues({ store, github, plane })));
+  }
   store.setMeta("last_reconcile_at", new Date().toISOString());
   return { githubOk, planeOk, errors };
 }

@@ -40,6 +40,80 @@ export interface GithubInstallation {
   accountType: string;
   repositorySelection: string;
   suspended: boolean;
+  /** Whether the installation may read and write issues and is sent issue events. Needed for issue sync. */
+  canSyncIssues: boolean;
+}
+
+export interface GithubIssue {
+  id: number;
+  number: number;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  /** "not_planned" when closed as not planned; otherwise empty or "completed". */
+  stateReason: string;
+  htmlUrl: string;
+  createdAt: string;
+  updatedAt: string;
+  authorLogin: string;
+  isPullRequest: boolean;
+}
+
+/** Reads an issue from either a webhook payload or the REST API. Null if it is not usable. */
+export function toIssue(raw: unknown): GithubIssue | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, any>;
+  const id = Number(r.id);
+  const number = Number(r.number);
+  const htmlUrl = typeof r.html_url === "string" ? r.html_url : "";
+  if (!Number.isSafeInteger(id) || !Number.isSafeInteger(number) || number <= 0 || !htmlUrl.startsWith("https://")) {
+    return null;
+  }
+  return {
+    id,
+    number,
+    title: String(r.title ?? ""),
+    body: String(r.body ?? ""),
+    state: r.state === "closed" ? "closed" : "open",
+    stateReason: String(r.state_reason ?? ""),
+    htmlUrl,
+    createdAt: String(r.created_at ?? ""),
+    updatedAt: String(r.updated_at ?? ""),
+    authorLogin: String(r.user?.login ?? ""),
+    isPullRequest: r.pull_request !== undefined && r.pull_request !== null,
+  };
+}
+
+export interface GithubComment {
+  id: number;
+  body: string;
+  authorLogin: string;
+  /** Id of the GitHub App that wrote the comment, if one did. */
+  viaAppId: number | null;
+  /** Number of the issue the comment belongs to. 0 when GitHub did not say. */
+  issueNumber: number;
+  updatedAt: string;
+}
+
+export function toComment(raw: unknown): GithubComment | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, any>;
+  const id = Number(r.id);
+  if (!Number.isSafeInteger(id)) return null;
+  const viaApp = Number(r.performed_via_github_app?.id);
+  const issueNumber = Number(
+    String(r.issue_url ?? "")
+      .split("/")
+      .pop()
+  );
+  return {
+    id,
+    body: String(r.body ?? ""),
+    authorLogin: String(r.user?.login ?? ""),
+    viaAppId: Number.isSafeInteger(viaApp) ? viaApp : null,
+    issueNumber: Number.isSafeInteger(issueNumber) ? issueNumber : 0,
+    updatedAt: String(r.updated_at ?? ""),
+  };
 }
 
 export type PullRequestState = "draft" | "open" | "merged" | "closed";
@@ -94,14 +168,16 @@ export function buildManifest(config: Config, org: string): Record<string, unkno
     setup_url: publicUrl(config, "/github/install/callback"),
     setup_on_update: true,
     public: false,
-    default_permissions: { metadata: "read", pull_requests: "read" },
+    // Issues is read and write because issue sync changes titles and states and
+    // posts comments on GitHub. Pull requests stay read-only.
+    default_permissions: { metadata: "read", pull_requests: "read", issues: "write" },
   };
   // GitHub rejects a manifest whose webhook address is not reachable from the
   // internet (localhost), even an inactive one. Without webhooks the app is
   // created with no hook at all and the periodic refresh keeps it in step.
   if (config.webhooksEnabled) {
     manifest.hook_attributes = { url: webhookUrl(config), active: true };
-    manifest.default_events = ["pull_request"];
+    manifest.default_events = ["pull_request", "issues", "issue_comment"];
   }
   return manifest;
 }
@@ -254,6 +330,11 @@ export class GithubClient {
       accountType: String(r.account?.type ?? ""),
       repositorySelection: String(r.repository_selection ?? ""),
       suspended: Boolean(r.suspended_at),
+      canSyncIssues:
+        r.permissions?.issues === "write" &&
+        Array.isArray(r.events) &&
+        r.events.includes("issues") &&
+        r.events.includes("issue_comment"),
     };
   }
 
@@ -304,5 +385,82 @@ export class GithubClient {
       token
     );
     return raw.map(toPullRequest).filter((pr): pr is GithubPullRequest => pr !== null);
+  }
+
+  // ---- Issues (issue sync) ------------------------------------------------
+
+  private repoPath(fullName: string): string {
+    return fullName.split("/").map(encodeURIComponent).join("/");
+  }
+
+  async updateIssue(
+    appId: number,
+    pem: string,
+    installationId: number,
+    fullName: string,
+    number: number,
+    change: { title?: string; state?: "open" | "closed"; stateReason?: "completed" | "not_planned" | "reopened" }
+  ): Promise<void> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const body: Record<string, string> = {};
+    if (change.title !== undefined) body.title = change.title;
+    if (change.state !== undefined) body.state = change.state;
+    if (change.stateReason !== undefined) body.state_reason = change.stateReason;
+    await this.api(`/repos/${this.repoPath(fullName)}/issues/${number}`, token, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+  }
+
+  /** Posts a comment and returns its id. */
+  async createIssueComment(
+    appId: number,
+    pem: string,
+    installationId: number,
+    fullName: string,
+    number: number,
+    body: string
+  ): Promise<number> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const r = await this.api<{ id: number }>(`/repos/${this.repoPath(fullName)}/issues/${number}/comments`, token, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    });
+    return Number(r.id);
+  }
+
+  /** One page of issues (not pull requests) updated at or after `since`, oldest update first. */
+  async listIssuesSince(
+    appId: number,
+    pem: string,
+    installationId: number,
+    fullName: string,
+    since: string,
+    page: number
+  ): Promise<{ issues: GithubIssue[]; more: boolean }> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const raw = await this.api<unknown[]>(
+      `/repos/${this.repoPath(fullName)}/issues?state=all&sort=updated&direction=asc&per_page=100&page=${page}&since=${encodeURIComponent(since)}`,
+      token
+    );
+    const issues = raw.map(toIssue).filter((i): i is GithubIssue => i !== null && !i.isPullRequest);
+    return { issues, more: raw.length === 100 };
+  }
+
+  /** One page of issue comments in a repository updated at or after `since`, oldest first. */
+  async listIssueCommentsSince(
+    appId: number,
+    pem: string,
+    installationId: number,
+    fullName: string,
+    since: string,
+    page: number
+  ): Promise<{ comments: GithubComment[]; more: boolean }> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const raw = await this.api<unknown[]>(
+      `/repos/${this.repoPath(fullName)}/issues/comments?sort=updated&direction=asc&per_page=100&page=${page}&since=${encodeURIComponent(since)}`,
+      token
+    );
+    return { comments: raw.map(toComment).filter((c): c is GithubComment => c !== null), more: raw.length === 100 };
   }
 }

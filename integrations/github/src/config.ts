@@ -18,6 +18,8 @@ export interface Config {
   planeBaseUrl: string;
   planeWorkspaceSlug: string;
   planeApiToken: string;
+  /** Secret of the webhook created in Plane for this service. Empty until one is set up. */
+  planeWebhookSecret: string;
   githubApiUrl: string;
   githubWebUrl: string;
   defaultGithubOrg: string;
@@ -89,6 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     planeBaseUrl: (env.PLANE_BASE_URL?.trim() || "http://localhost").replace(/\/+$/, ""),
     planeWorkspaceSlug: required(env, "PLANE_WORKSPACE_SLUG"),
     planeApiToken: env.PLANE_API_TOKEN?.trim() ?? "",
+    planeWebhookSecret: env.PLANE_WEBHOOK_SECRET?.trim() ?? "",
     githubApiUrl: (env.GITHUB_API_URL?.trim() || "https://api.github.com").replace(/\/+$/, ""),
     githubWebUrl: (env.GITHUB_WEB_URL?.trim() || "https://github.com").replace(/\/+$/, ""),
     defaultGithubOrg: env.GITHUB_ORG?.trim() ?? "",

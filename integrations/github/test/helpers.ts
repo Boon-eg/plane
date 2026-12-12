@@ -17,6 +17,7 @@ export const SETUP_SECRET = "test-setup-secret-0123456789";
 export const PLANE_TOKEN = "plane_api_test_token_value";
 export const CLIENT_SECRET = "gh-client-secret-value";
 export const WEBHOOK_SECRET = "gh-webhook-secret-value";
+export const PLANE_WEBHOOK_SECRET = "plane-webhook-secret-value";
 
 export const { privateKey: TEST_PEM } = generateKeyPairSync("rsa", {
   modulusLength: 2048,
@@ -35,6 +36,7 @@ export function makeConfig(overrides: Record<string, string> = {}): Config {
     PLANE_BASE_URL: "http://plane.test",
     PLANE_WORKSPACE_SLUG: "boon",
     PLANE_API_TOKEN: PLANE_TOKEN,
+    PLANE_WEBHOOK_SECRET,
     GITHUB_ORG: "acme",
     ...overrides,
   });
@@ -45,11 +47,21 @@ export interface World {
   manifestCodes: Set<string>;
   oauthCodes: Map<string, string>; // code -> user token
   userInstallations: Map<string, number[]>; // user token -> installation ids
-  installations: Map<number, { login: string; selection: string; suspended: boolean }>;
+  installations: Map<number, { login: string; selection: string; suspended: boolean; noIssues?: boolean }>;
+  /** GitHub issues as the REST API returns them, by repository full name. */
+  ghIssues: Map<string, Array<Record<string, any>>>;
+  /** GitHub issue comments, by repository full name. */
+  ghComments: Map<string, Array<Record<string, any>>>;
+  /** Comments on Plane work items, by work item id. */
+  planeComments: Map<string, Array<{ id: string; comment_html: string; external_id: string }>>;
+  nextId: number;
   repos: Map<number, Array<{ id: number; full_name: string; private: boolean }>>;
   projects: Array<{ id: string; name: string; identifier: string }>;
   /** Plane work items by readable id, e.g. "BOON-12". */
-  workItems: Map<string, { id: string; project: string; state: string }>;
+  workItems: Map<
+    string,
+    { id: string; project: string; state: string; name?: string; description_html?: string; external_id?: string }
+  >;
   /** States of each Plane project, by project id. */
   states: Map<string, Array<{ id: string; name: string; group: string }>>;
   /** Links on each Plane work item, by work item id. */
@@ -106,6 +118,10 @@ export function makeWorld(): World {
     ]),
     links: new Map(),
     pulls: new Map(),
+    ghIssues: new Map(),
+    ghComments: new Map(),
+    planeComments: new Map(),
+    nextId: 100,
     nextLinkId: 1,
     planeDown: false,
     githubDown: false,
@@ -147,12 +163,62 @@ export function makeFetch(world: World): FetchLike {
       ) {
         const item = [...world.workItems.values()].find((w) => w.id === p![2] && w.project === p![1]);
         if (!item) return json({}, 404);
-        const body = JSON.parse(String(init.body)) as { state: string };
-        if (!(world.states.get(item.project) ?? []).some((s) => s.id === body.state)) {
-          return json({ state: ["State is not valid please pass a valid state_id"] }, 400);
+        const body = JSON.parse(String(init.body)) as { state?: string; name?: string; description_html?: string };
+        if (body.state !== undefined) {
+          if (!(world.states.get(item.project) ?? []).some((s) => s.id === body.state)) {
+            return json({ state: ["State is not valid please pass a valid state_id"] }, 400);
+          }
+          item.state = body.state;
         }
-        item.state = body.state;
+        if (body.name !== undefined) item.name = body.name;
+        if (body.description_html !== undefined) item.description_html = body.description_html;
         return json({ id: item.id, state: item.state });
+      }
+      if ((p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/work-items\/([^/]+)\/$/))) {
+        const item = [...world.workItems.values()].find((w) => w.id === p![2] && w.project === p![1]);
+        return item
+          ? json({ id: item.id, project: item.project, name: item.name ?? "", state: item.state })
+          : json({}, 404);
+      }
+      if ((p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/work-items\/$/))) {
+        const projectId = p[1]!;
+        const identifier = world.projects.find((pr) => pr.id === projectId)?.identifier;
+        if (!identifier) return json({}, 404);
+        const entries = [...world.workItems.entries()].filter(([, w]) => w.project === projectId);
+        if (method === "GET") {
+          const found = entries.find(([, w]) => w.external_id === url.searchParams.get("external_id"));
+          return found ? json({ id: found[1].id, sequence_id: Number(found[0].split("-")[1]) }) : json({}, 404);
+        }
+        if (method === "POST") {
+          const body = JSON.parse(String(init.body)) as { name: string; description_html: string; external_id: string };
+          const dup = entries.find(([, w]) => w.external_id === body.external_id);
+          if (dup) return json({ error: "exists", id: dup[1].id }, 409);
+          const sequence = world.nextId++;
+          const defaultState = (world.states.get(projectId) ?? []).find((s) => s.group === "backlog")?.id ?? "";
+          const item = {
+            id: `wi-${sequence}`,
+            project: projectId,
+            state: defaultState,
+            name: body.name,
+            description_html: body.description_html,
+            external_id: body.external_id,
+          };
+          world.workItems.set(`${identifier}-${sequence}`, item);
+          return json({ id: item.id, sequence_id: sequence }, 201);
+        }
+      }
+      if (
+        (p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/work-items\/([^/]+)\/comments\/$/)) &&
+        method === "POST"
+      ) {
+        if (![...world.workItems.values()].some((w) => w.id === p![2])) return json({}, 404);
+        const body = JSON.parse(String(init.body)) as { comment_html: string; external_id: string };
+        const list = world.planeComments.get(p[2]!) ?? [];
+        world.planeComments.set(p[2]!, list);
+        if (list.some((c) => c.external_id === body.external_id)) return json({ error: "exists" }, 409);
+        const comment = { id: `pc-${world.nextId++}`, comment_html: body.comment_html, external_id: body.external_id };
+        list.push(comment);
+        return json(comment, 201);
       }
       if (
         (p = url.pathname.match(
@@ -225,11 +291,45 @@ export function makeFetch(world: World): FetchLike {
           account: { login: inst.login, type: "Organization" },
           repository_selection: inst.selection,
           suspended_at: inst.suspended ? "2026-01-01T00:00:00Z" : null,
+          permissions: inst.noIssues
+            ? { metadata: "read", pull_requests: "read" }
+            : { metadata: "read", pull_requests: "read", issues: "write" },
+          events: inst.noIssues ? ["pull_request"] : ["pull_request", "issues", "issue_comment"],
         });
       }
       if ((m = url.pathname.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && method === "POST") {
         if (!world.installations.has(Number(m[1]))) return json({ message: "Not Found" }, 404);
         return json({ token: `inst-token-${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/)) && method === "PATCH") {
+        const issue = (world.ghIssues.get(m[1]!) ?? []).find((i) => i.number === Number(m![2]));
+        if (!issue) return json({ message: "Not Found" }, 404);
+        Object.assign(issue, JSON.parse(String(init.body)));
+        return json(issue);
+      }
+      if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/(\d+)\/comments$/)) && method === "POST") {
+        const list = world.ghComments.get(m[1]!) ?? [];
+        world.ghComments.set(m[1]!, list);
+        const comment = {
+          id: world.nextId++,
+          body: (JSON.parse(String(init.body)) as { body: string }).body,
+          user: { login: "plane-github-sync-acme[bot]" },
+          performed_via_github_app: { id: 4242 },
+          issue_url: `https://api.github.com/repos/${m[1]}/issues/${m[2]}`,
+          updated_at: "2026-12-12T13:00:00Z",
+        };
+        list.push(comment);
+        return json(comment, 201);
+      }
+      if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/issues\/comments$/))) {
+        const since = url.searchParams.get("since") ?? "";
+        const list = (world.ghComments.get(m[1]!) ?? []).filter((c) => String(c.updated_at) >= since);
+        return json(url.searchParams.get("page") === "1" ? list : []);
+      }
+      if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/issues$/))) {
+        const since = url.searchParams.get("since") ?? "";
+        const list = (world.ghIssues.get(m[1]!) ?? []).filter((i) => String(i.updated_at) >= since);
+        return json(url.searchParams.get("page") === "1" ? list : []);
       }
       if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls$/))) {
         const all = [...(world.pulls.get(m[1]!) ?? [])];
@@ -261,6 +361,8 @@ export interface Harness {
   /** Runs the whole create-app and install flow as the organization owner. */
   connect: (session: { cookie: string; csrf: string }) => Promise<void>;
   signedWebhook: (event: string, delivery: string, payload: unknown, secret?: string) => Promise<Response>;
+  /** Sends a webhook as Plane would, signed with the Plane webhook secret. */
+  planeWebhook: (event: string, delivery: string, payload: unknown, secret?: string) => Promise<Response>;
 }
 
 export function makeHarness(overrides: Record<string, string> = {}): Harness {
@@ -324,7 +426,21 @@ export function makeHarness(overrides: Record<string, string> = {}): Harness {
     });
   };
 
-  return { config, world, store, github, plane, app, request, login, post, connect, signedWebhook };
+  const planeWebhook: Harness["planeWebhook"] = (event, delivery, payload, secret = PLANE_WEBHOOK_SECRET) => {
+    const body = JSON.stringify(payload);
+    return request("/webhooks/plane", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-plane-event": event,
+        "x-plane-delivery": delivery,
+        "x-plane-signature": hmacSha256Hex(secret, body),
+      },
+      body,
+    });
+  };
+
+  return { config, world, store, github, plane, app, request, login, post, connect, signedWebhook, planeWebhook };
 }
 
 export const location = (res: Response): string => res.headers.get("location") ?? "";

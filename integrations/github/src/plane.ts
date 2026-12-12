@@ -167,11 +167,7 @@ export class PlaneClient {
   }
 
   async setWorkItemState(projectId: string, workItemId: string, stateId: string): Promise<void> {
-    await this.request(
-      "PATCH",
-      `/projects/${encodeURIComponent(projectId)}/work-items/${encodeURIComponent(workItemId)}/`,
-      { state: stateId }
-    );
+    await this.updateWorkItem(projectId, workItemId, { stateId });
   }
 
   private linksPath(projectId: string, workItemId: string): string {
@@ -208,6 +204,84 @@ export class PlaneClient {
       await this.request("DELETE", `${this.linksPath(projectId, workItemId)}${encodeURIComponent(linkId)}/`);
     } catch (error) {
       if (error instanceof PlaneError && error.status === 404) return;
+      throw error;
+    }
+  }
+
+  // ---- Creating and changing work items (issue sync) ----------------------
+  // Verified against Plane v1.5.1: apps/api/plane/api/views/issue.py. Creating
+  // a work item or comment with an external_source and external_id that already
+  // exist answers 409, which makes a retried creation safe.
+
+  private workItemsPath(projectId: string): string {
+    return `/projects/${encodeURIComponent(projectId)}/work-items/`;
+  }
+
+  async getWorkItemById(projectId: string, workItemId: string): Promise<PlaneWorkItem | null> {
+    try {
+      const r = await this.get<Record<string, any>>(
+        `${this.workItemsPath(projectId)}${encodeURIComponent(workItemId)}/`
+      );
+      const state = typeof r.state === "object" && r.state !== null ? r.state.id : r.state;
+      return { id: String(r.id), projectId, name: String(r.name ?? ""), stateId: String(state ?? "") };
+    } catch (error) {
+      if (error instanceof PlaneError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Creates a work item that mirrors something elsewhere. If one with the same
+   * external id already exists in the project, returns that one instead.
+   */
+  async createExternalWorkItem(
+    projectId: string,
+    item: { name: string; descriptionHtml: string; externalSource: string; externalId: string }
+  ): Promise<{ id: string; sequenceId: number; created: boolean }> {
+    try {
+      const r = await this.request<Record<string, unknown>>("POST", this.workItemsPath(projectId), {
+        name: item.name,
+        description_html: item.descriptionHtml,
+        external_source: item.externalSource,
+        external_id: item.externalId,
+      });
+      return { id: String(r.id), sequenceId: Number(r.sequence_id), created: true };
+    } catch (error) {
+      if (!(error instanceof PlaneError) || error.status !== 409) throw error;
+      const existing = await this.get<Record<string, unknown>>(
+        `${this.workItemsPath(projectId)}?external_source=${encodeURIComponent(item.externalSource)}&external_id=${encodeURIComponent(item.externalId)}`
+      );
+      return { id: String(existing.id), sequenceId: Number(existing.sequence_id), created: false };
+    }
+  }
+
+  async updateWorkItem(
+    projectId: string,
+    workItemId: string,
+    change: { name?: string; descriptionHtml?: string; stateId?: string }
+  ): Promise<void> {
+    const body: Record<string, string> = {};
+    if (change.name !== undefined) body.name = change.name;
+    if (change.descriptionHtml !== undefined) body.description_html = change.descriptionHtml;
+    if (change.stateId !== undefined) body.state = change.stateId;
+    await this.request("PATCH", `${this.workItemsPath(projectId)}${encodeURIComponent(workItemId)}/`, body);
+  }
+
+  /** Adds a comment. Returns its id, or null if a comment with this external id already exists. */
+  async createExternalComment(
+    projectId: string,
+    workItemId: string,
+    comment: { html: string; externalSource: string; externalId: string }
+  ): Promise<string | null> {
+    try {
+      const r = await this.request<Record<string, unknown>>(
+        "POST",
+        `${this.workItemsPath(projectId)}${encodeURIComponent(workItemId)}/comments/`,
+        { comment_html: comment.html, external_source: comment.externalSource, external_id: comment.externalId }
+      );
+      return String(r.id);
+    } catch (error) {
+      if (error instanceof PlaneError && error.status === 409) return null;
       throw error;
     }
   }

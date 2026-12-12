@@ -11,10 +11,11 @@ import type { Config } from "./config.ts";
 import { randomToken, safeEqual } from "./crypto.ts";
 import type { StateRules, Store } from "./db.ts";
 import { buildManifest, type GithubClient } from "./github.ts";
+import { sinceKey } from "./issuesync.ts";
 import type { PlaneClient, PlaneProject, PlaneState } from "./plane.ts";
 import { reconcile } from "./reconcile.ts";
 import { RULE_STATES, dashboardPage, loginPage, manifestHandoffPage } from "./views.ts";
-import { handleGithubWebhook } from "./webhooks.ts";
+import { handleGithubWebhook, handlePlaneWebhook } from "./webhooks.ts";
 
 export interface Deps {
   config: Config;
@@ -101,6 +102,8 @@ export function createApp(deps: Deps): Hono<Env> {
   };
 
   // ---- Unauthenticated endpoints ----------------------------------------
+  // Both webhook endpoints verify a signature over the raw body before
+  // looking at anything else.
 
   app.get("/healthz", (c) => c.json({ ok: true }));
 
@@ -109,10 +112,27 @@ export function createApp(deps: Deps): Hono<Env> {
     const result = await handleGithubWebhook(
       store,
       plane,
+      github,
       {
         signature: c.req.header("x-hub-signature-256"),
         delivery: c.req.header("x-github-delivery"),
         event: c.req.header("x-github-event"),
+      },
+      rawBody
+    );
+    return c.json({ outcome: result.outcome }, result.status);
+  });
+
+  app.post("/webhooks/plane", async (c) => {
+    const rawBody = Buffer.from(await c.req.arrayBuffer());
+    const result = await handlePlaneWebhook(
+      { store, plane, github },
+      config.planeWebhookSecret,
+      config.planeWorkspaceSlug,
+      {
+        signature: c.req.header("x-plane-signature"),
+        delivery: c.req.header("x-plane-delivery"),
+        event: c.req.header("x-plane-event"),
       },
       rawBody
     );
@@ -183,6 +203,16 @@ export function createApp(deps: Deps): Hono<Env> {
         // Shown on the page as "could not be loaded".
       }
     }
+    const issueSyncByRepo: Record<number, { since: string | null; githubAllows: boolean }> = {};
+    for (const m of mappings) {
+      if (!m.issueSync) continue;
+      const repo = store.getRepository(m.repoId);
+      issueSyncByRepo[m.repoId] = {
+        since: store.getMeta(sinceKey(m.repoId)) || null,
+        // Unknown (not refreshed yet) is not reported as a problem.
+        githubAllows: !repo || store.getMeta(`can_sync_issues:${repo.installationId}`) !== "0",
+      };
+    }
     return c.html(
       dashboardPage({
         base,
@@ -206,6 +236,10 @@ export function createApp(deps: Deps): Hono<Env> {
         linkedPullRequests: store.recentLinkedPullRequests(),
         statesByProject,
         rulesByRepo,
+        issueSyncByRepo,
+        planeWebhookConfigured: config.planeWebhookSecret !== "",
+        lastPlaneWebhookAt: store.lastDeliveryAt("plane"),
+        mirroredIssues: store.recentIssueLinks(),
       })
     );
   });
@@ -339,7 +373,26 @@ export function createApp(deps: Deps): Hono<Env> {
     }
     if (!project) return redirectTo(c, "/", "bad_input");
     // Moving a repository to another project discards its state rules, which named the old project's states.
-    if (store.getMappingByRepo(repoId)?.planeProjectId !== project.id) store.setMeta(`state_rules_saved:${repoId}`, "");
+    const previous = store.getMappingByRepo(repoId);
+    if (previous?.planeProjectId !== project.id) {
+      store.setMeta(`state_rules_saved:${repoId}`, "");
+      // Pairings point at work items of the old project; mirroring starts afresh in the new one.
+      store.deleteIssueLinksForRepo(repoId);
+      store.setMeta(sinceKey(repoId), "");
+      store.setMeta(`issue_cursor:${repoId}`, "");
+    }
+    // Issue sync starts when it is saved switched on, and mirrors issues opened from then on.
+    if (form.issue_sync !== "on") {
+      store.setMeta(sinceKey(repoId), "");
+      store.setMeta(`issue_cursor:${repoId}`, "");
+    } else if (!store.getMeta(sinceKey(repoId))) {
+      store.setMeta(
+        sinceKey(repoId),
+        now()
+          .toISOString()
+          .replace(/\.\d{3}Z$/, "Z")
+      );
+    }
     store.saveMapping({
       repoId,
       planeProjectId: project.id,
@@ -382,7 +435,12 @@ export function createApp(deps: Deps): Hono<Env> {
     const id = Number(c.req.param("id"));
     if (!Number.isSafeInteger(id)) return redirectTo(c, "/", "bad_input");
     const removed = store.listMappings().find((m) => m.id === id);
-    if (removed) store.setMeta(`state_rules_saved:${removed.repoId}`, "");
+    if (removed) {
+      store.setMeta(`state_rules_saved:${removed.repoId}`, "");
+      store.deleteIssueLinksForRepo(removed.repoId);
+      store.setMeta(sinceKey(removed.repoId), "");
+      store.setMeta(`issue_cursor:${removed.repoId}`, "");
+    }
     store.deleteMapping(id);
     return redirectTo(c, "/", "mapping_removed");
   });

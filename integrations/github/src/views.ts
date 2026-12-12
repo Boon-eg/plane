@@ -10,6 +10,7 @@ import type { HtmlEscapedString } from "hono/utils/html";
 import type {
   FailureRow,
   GithubAppRecord,
+  IssueLinkRow,
   Installation,
   LinkedPullRequestRow,
   Mapping,
@@ -166,6 +167,11 @@ export interface DashboardData {
   statesByProject: Record<string, PlaneState[]>;
   /** Saved state rules, by repository id. */
   rulesByRepo: Record<number, StateRules>;
+  /** For repositories with issue sync ticked: when it started (null if not yet) and whether GitHub allows it. */
+  issueSyncByRepo: Record<number, { since: string | null; githubAllows: boolean }>;
+  planeWebhookConfigured: boolean;
+  lastPlaneWebhookAt: string | null;
+  mirroredIssues: IssueLinkRow[];
 }
 
 /** Pull request states a rule can be set for, in the order they usually happen. */
@@ -284,6 +290,35 @@ export function dashboardPage(d: DashboardData): Markup {
       <label><input type="checkbox" name="state_automation" ${!m || m.stateAutomation ? "checked" : ""} /> State rules</label>
       <label><input type="checkbox" name="issue_sync" ${m?.issueSync ? "checked" : ""} /> Issue sync</label>`;
 
+  const issueSyncRow = (m: Mapping) => {
+    const info = d.issueSyncByRepo[m.repoId];
+    const problems = [
+      info?.since ? null : html`Press <strong>Save</strong> on this repository to start it.`,
+      info?.githubAllows === false
+        ? html`The GitHub App lacks the Issues permission (read and write) or the Issues and Issue comment events. Add
+            them in the app's settings on GitHub and approve the request on the installation, or use "Replace this app".`
+        : null,
+      d.planeWebhookConfigured
+        ? null
+        : html`Changes made in Plane are not sent to GitHub until a Plane webhook is set up (<code>PLANE_WEBHOOK_SECRET</code>).`,
+    ].filter((p) => p !== null);
+    return html`<tr>
+      <td></td>
+      <td colspan="4">
+        Issue sync for ${m.repoFullName}
+        ${
+          !info?.since
+            ? html`<span class="tag warn">not started</span>`
+            : problems.length > 0
+              ? html`<span class="tag warn">needs attention</span>`
+              : html`<span class="tag ok">running</span>`
+        }
+        ${info?.since ? html`<span class="muted">mirroring issues opened since ${when(info.since)}</span>` : html``}
+        ${problems.length > 0 ? html`<ul>${problems.map((p) => html`<li>${p}</li>`)}</ul>` : html``}
+      </td>
+    </tr>`;
+  };
+
   const rulesRow = (m: Mapping) => {
     const states = d.statesByProject[m.planeProjectId];
     const saved = d.rulesByRepo[m.repoId];
@@ -379,7 +414,7 @@ export function dashboardPage(d: DashboardData): Markup {
                   </form>
                 </td>
               </tr>
-              ${m.stateAutomation ? rulesRow(m) : html``}`
+              ${m.stateAutomation ? rulesRow(m) : html``} ${m.issueSync ? issueSyncRow(m) : html``}`
           )}
           ${unmapped.map(
             (r) =>
@@ -409,8 +444,9 @@ export function dashboardPage(d: DashboardData): Markup {
           With PR linking on, a pull request that names a work item of the linked project in its branch, title or
           description (for example <code>${d.mappings[0]?.planeProjectIdentifier ?? "ABC"}-12</code>) is added to that
           work item as a link, and the link's title follows the pull request's state. With State rules on, the work
-          item also moves to the state you choose as the pull request progresses. Issue sync is stored but not active
-          yet.
+          item also moves to the state you choose as the pull request progresses. With Issue sync on, an issue opened
+          on GitHub from then on becomes a work item, and titles, open or closed state and new comments are kept the
+          same on both sides. Issues that already existed are not imported.
         </p>`
     }
   </section>`;
@@ -438,6 +474,31 @@ export function dashboardPage(d: DashboardData): Markup {
     }
   </section>`;
 
+  const issuesSection = html`<section>
+    <h2>Mirrored issues</h2>
+    ${
+      d.mirroredIssues.length === 0
+        ? html`<p class="muted">No GitHub issue is mirrored to a work item yet.</p>`
+        : html`<table>
+            <tr>
+              <th>GitHub issue</th>
+              <th>Work item</th>
+              <th>State</th>
+              <th>Title</th>
+            </tr>
+            ${d.mirroredIssues.map(
+              (i) =>
+                html`<tr>
+                  <td><a href="${i.htmlUrl}" rel="noreferrer">${i.repoFullName}#${i.number}</a></td>
+                  <td>${i.identifier}-${i.planeSequenceId}</td>
+                  <td>${i.syncedState}</td>
+                  <td>${i.syncedTitle}</td>
+                </tr>`
+            )}
+          </table>`
+    }
+  </section>`;
+
   const healthSection = html`<section>
     <h2>Health</h2>
     <table>
@@ -449,6 +510,18 @@ export function dashboardPage(d: DashboardData): Markup {
               ? html`enabled, last received ${when(d.lastGithubWebhookAt)}`
               : html`<span class="tag warn">off</span> This address is not reachable from the internet, so changes are picked
                 up by the periodic refresh instead.`
+          }
+        </td>
+      </tr>
+      <tr>
+        <td>Webhooks from Plane</td>
+        <td>
+          ${
+            d.planeWebhookConfigured
+              ? html`configured, last received ${when(d.lastPlaneWebhookAt)}`
+              : html`<span class="tag warn">not set up</span> Only needed for issue sync. Create a webhook in Plane
+                  pointing at this service's <code>${d.base}/webhooks/plane</code> address and put its secret in
+                  <code>PLANE_WEBHOOK_SECRET</code>.`
           }
         </td>
       </tr>
@@ -503,6 +576,6 @@ export function dashboardPage(d: DashboardData): Markup {
           <button type="submit">Sign out</button>
         </form>
       </header>
-      ${flash(d.msg)} ${planeSection} ${appSection} ${installSection} ${mappingSection} ${prSection} ${healthSection}`
+      ${flash(d.msg)} ${planeSection} ${appSection} ${installSection} ${mappingSection} ${prSection} ${issuesSection} ${healthSection}`
   );
 }

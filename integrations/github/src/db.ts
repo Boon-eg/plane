@@ -80,6 +80,28 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS issue_links (
+  repo_id           INTEGER NOT NULL,
+  number            INTEGER NOT NULL,
+  github_issue_id   INTEGER NOT NULL,
+  html_url          TEXT NOT NULL,
+  plane_project_id  TEXT NOT NULL,
+  plane_issue_id    TEXT NOT NULL UNIQUE,
+  plane_sequence_id INTEGER NOT NULL,
+  synced_title      TEXT NOT NULL,
+  synced_state      TEXT NOT NULL,
+  synced_body_hash  TEXT NOT NULL,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (repo_id, number)
+);
+CREATE TABLE IF NOT EXISTS comment_links (
+  github_comment_id INTEGER PRIMARY KEY,
+  plane_comment_id  TEXT NOT NULL UNIQUE,
+  repo_id           INTEGER NOT NULL,
+  number            INTEGER NOT NULL,
+  created_at        TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS state_rules (
   repo_id          INTEGER NOT NULL,
   pr_state         TEXT NOT NULL,
@@ -165,6 +187,30 @@ export interface Mapping {
 
 /** Which Plane state a work item moves to when its pull request reaches a state. */
 export type StateRules = Partial<Record<string, { stateId: string; stateName: string }>>;
+
+/**
+ * A GitHub issue and the Plane work item that mirrors it. The synced_* values
+ * are what both sides were last known to agree on; an incoming change that
+ * matches them is an echo of our own write and is ignored.
+ */
+export interface IssueLink {
+  repoId: number;
+  number: number;
+  githubIssueId: number;
+  htmlUrl: string;
+  planeProjectId: string;
+  planeIssueId: string;
+  planeSequenceId: number;
+  syncedTitle: string;
+  syncedState: "open" | "closed";
+  syncedBodyHash: string;
+}
+
+export interface IssueLinkRow extends IssueLink {
+  repoFullName: string;
+  identifier: string;
+  updatedAt: string;
+}
 
 export interface StoredPullRequest {
   repoId: number;
@@ -498,6 +544,113 @@ export class Store {
   deleteMapping(id: number): void {
     this.db.prepare("DELETE FROM state_rules WHERE repo_id IN (SELECT repo_id FROM mappings WHERE id = ?)").run(id);
     this.db.prepare("DELETE FROM mappings WHERE id = ?").run(id);
+  }
+
+  // ---- Issue sync ---------------------------------------------------------
+
+  private toIssueLink(r: Row): IssueLink {
+    return {
+      repoId: Number(r.repo_id),
+      number: Number(r.number),
+      githubIssueId: Number(r.github_issue_id),
+      htmlUrl: String(r.html_url),
+      planeProjectId: String(r.plane_project_id),
+      planeIssueId: String(r.plane_issue_id),
+      planeSequenceId: Number(r.plane_sequence_id),
+      syncedTitle: String(r.synced_title),
+      syncedState: r.synced_state === "closed" ? "closed" : "open",
+      syncedBodyHash: String(r.synced_body_hash),
+    };
+  }
+
+  getIssueLink(repoId: number, number: number): IssueLink | null {
+    const r = this.db.prepare("SELECT * FROM issue_links WHERE repo_id = ? AND number = ?").get(repoId, number) as
+      | Row
+      | undefined;
+    return r ? this.toIssueLink(r) : null;
+  }
+
+  getIssueLinkByPlaneIssue(planeIssueId: string): IssueLink | null {
+    const r = this.db.prepare("SELECT * FROM issue_links WHERE plane_issue_id = ?").get(planeIssueId) as
+      | Row
+      | undefined;
+    return r ? this.toIssueLink(r) : null;
+  }
+
+  saveIssueLink(link: IssueLink): void {
+    const ts = this.ts();
+    this.db
+      .prepare(
+        `INSERT INTO issue_links (repo_id, number, github_issue_id, html_url, plane_project_id, plane_issue_id,
+           plane_sequence_id, synced_title, synced_state, synced_body_hash, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repo_id, number) DO UPDATE SET synced_title = excluded.synced_title,
+           synced_state = excluded.synced_state, synced_body_hash = excluded.synced_body_hash,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        link.repoId,
+        link.number,
+        link.githubIssueId,
+        link.htmlUrl,
+        link.planeProjectId,
+        link.planeIssueId,
+        link.planeSequenceId,
+        link.syncedTitle,
+        link.syncedState,
+        link.syncedBodyHash,
+        ts,
+        ts
+      );
+  }
+
+  deleteIssueLink(repoId: number, number: number): void {
+    this.db.prepare("DELETE FROM comment_links WHERE repo_id = ? AND number = ?").run(repoId, number);
+    this.db.prepare("DELETE FROM issue_links WHERE repo_id = ? AND number = ?").run(repoId, number);
+  }
+
+  /** Forgets every pairing of a repository, for example when it moves to another project. */
+  deleteIssueLinksForRepo(repoId: number): void {
+    this.db.prepare("DELETE FROM comment_links WHERE repo_id = ?").run(repoId);
+    this.db.prepare("DELETE FROM issue_links WHERE repo_id = ?").run(repoId);
+  }
+
+  recentIssueLinks(limit = 15): IssueLinkRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT l.*, r.full_name, m.plane_project_identifier AS identifier
+         FROM issue_links l
+         LEFT JOIN repositories r ON r.repo_id = l.repo_id
+         LEFT JOIN mappings m ON m.repo_id = l.repo_id
+         ORDER BY l.updated_at DESC LIMIT ?`
+      )
+      .all(limit) as Row[];
+    return rows.map((r) =>
+      Object.assign(this.toIssueLink(r), {
+        repoFullName: String(r.full_name ?? `repository ${String(r.repo_id)}`),
+        identifier: String(r.identifier ?? "?"),
+        updatedAt: String(r.updated_at),
+      })
+    );
+  }
+
+  hasCommentLinkForGithub(githubCommentId: number): boolean {
+    return (
+      this.db.prepare("SELECT 1 FROM comment_links WHERE github_comment_id = ?").get(githubCommentId) !== undefined
+    );
+  }
+
+  hasCommentLinkForPlane(planeCommentId: string): boolean {
+    return this.db.prepare("SELECT 1 FROM comment_links WHERE plane_comment_id = ?").get(planeCommentId) !== undefined;
+  }
+
+  saveCommentLink(link: { githubCommentId: number; planeCommentId: string; repoId: number; number: number }): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO comment_links (github_comment_id, plane_comment_id, repo_id, number, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(link.githubCommentId, link.planeCommentId, link.repoId, link.number, this.ts());
   }
 
   // ---- State rules --------------------------------------------------------

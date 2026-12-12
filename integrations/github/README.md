@@ -14,9 +14,7 @@ integration.
 | 1. Connect and configure | Create the GitHub App, install it on an organization, link repositories to Plane projects, show connection health | Built; automated tests pass; not yet run against a real GitHub organization |
 | 2. Pull request linking  | Link a PR to the work item its branch, title or body names                                                        | Built; automated tests pass                                                 |
 | 3. State automation      | Move work items between states on PR events                                                                       | Built; automated tests pass                                                 |
-| 4. Issue sync            | Two-way sync of issues and comments                                                                               | Not built                                                                   |
-
-The "Issue sync" checkbox on the settings page is stored now and takes effect when stage 4 is built.
+| 4. Issue sync            | Two-way sync of issues and comments                                                                               | Built; automated tests pass                                                 |
 
 ## Pull request linking
 
@@ -95,13 +93,14 @@ These need your own accounts, so the service does not do them for you.
 
 See `.env.example` for every variable. The important ones:
 
-| Variable          | Meaning                                                                                                                                        |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `PUBLIC_ORIGIN`   | Where users and GitHub reach the service. The GitHub App's redirect and webhook addresses are built from it and fixed when the app is created. |
-| `BASE_PATH`       | Path prefix, default `/integrations/github`. Must match the proxy route.                                                                       |
-| `ENCRYPTION_KEY`  | Encrypts the GitHub App's private key, client secret and webhook secret in the database. Losing it means recreating the app.                   |
-| `SETUP_SECRET`    | Signs you in to the settings page.                                                                                                             |
-| `PLANE_API_TOKEN` | Token of the integration's Plane user.                                                                                                         |
+| Variable               | Meaning                                                                                                                                        |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUBLIC_ORIGIN`        | Where users and GitHub reach the service. The GitHub App's redirect and webhook addresses are built from it and fixed when the app is created. |
+| `BASE_PATH`            | Path prefix, default `/integrations/github`. Must match the proxy route.                                                                       |
+| `ENCRYPTION_KEY`       | Encrypts the GitHub App's private key, client secret and webhook secret in the database. Losing it means recreating the app.                   |
+| `SETUP_SECRET`         | Signs you in to the settings page.                                                                                                             |
+| `PLANE_API_TOKEN`      | Token of the integration's Plane user.                                                                                                         |
+| `PLANE_WEBHOOK_SECRET` | Issue sync only. Secret of the webhook you create in Plane pointing at this service.                                                           |
 
 ## How it handles the awkward cases
 
@@ -137,6 +136,60 @@ review, merged, closed without merging. Each can be "Do not move".
 
 State changes appear in Plane as made by the user who owns `PLANE_API_TOKEN`, which is the reason to give the
 integration its own user.
+
+## Issue sync
+
+Tick "Issue sync" for a repository and press Save. From that moment:
+
+| What happens                                          | Result on the other side                                                           |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| An issue is opened on GitHub                          | A work item is created in the linked project, with a link back to the GitHub issue |
+| The GitHub title changes                              | The work item is renamed                                                           |
+| The GitHub description changes                        | The work item's description is replaced                                            |
+| The GitHub issue is closed as completed / not planned | The work item moves to the project's first Completed / Cancelled state             |
+| The GitHub issue is reopened                          | A finished work item moves to the first Unstarted state                            |
+| Someone comments on GitHub                            | The comment is added in Plane, starting with who wrote it                          |
+| The work item is renamed in Plane                     | The GitHub issue is renamed                                                        |
+| The work item moves into Completed or Cancelled       | The GitHub issue is closed (completed / not planned)                               |
+| The work item moves out of those                      | The GitHub issue is reopened                                                       |
+| Someone comments in Plane                             | The comment is posted on GitHub by the app, starting with who wrote it             |
+
+Deliberate limits:
+
+- **Only issues opened on GitHub after sync was started are mirrored.** Existing issues are never imported, and a work
+  item created in Plane does not create a GitHub issue.
+- **The description goes one way, GitHub to Plane.** GitHub text is escaped and shown as typed (Markdown is not
+  rendered), so nothing from GitHub can inject markup into Plane. Editing the description in Plane is overwritten by
+  the next GitHub edit.
+- **Comment edits and deletions are not copied.** Labels, assignees, milestones and attachments are not synced.
+- **Deleting either side stops mirroring** and leaves the other side alone.
+- **Linking the repository to another project, or unticking Issue sync, forgets the pairings.** Mirroring starts
+  afresh from the next save.
+
+The settings page shows per repository whether issue sync is running and what is missing.
+
+### What it needs
+
+1. **GitHub App**: the Issues permission (read and write) and the Issues and Issue comment events. Apps created before
+   stage 4 lack them: add them under the app's "Permissions & events" on GitHub, then approve the request on the
+   installation. Apps created from now on ask for them.
+2. **A Plane webhook** (workspace settings, Webhooks) with the address
+   `<this service>/integrations/github/webhooks/plane` and the events Work items and Work item comments. Put the secret
+   Plane shows into `PLANE_WEBHOOK_SECRET` and restart this service. Without it, GitHub changes still reach Plane but
+   nothing goes from Plane to GitHub.
+3. **Plane must be allowed to call that address.** Plane refuses webhook addresses that resolve to private networks or
+   to its own host. When this service sits on a private network next to Plane, add its hostname to
+   `WEBHOOK_ALLOWED_HOSTS` in Plane's environment and restart Plane's api and worker.
+
+### How a change is kept from bouncing back
+
+Each pairing stores the title, open/closed state and description that both sides last agreed on. A change that matches
+the stored value is the integration's own write coming back and is ignored. The stored value is updated before the
+write to the other side and restored if that write fails, and work on one issue is done one step at a time. Comments
+are told apart by origin: the app's own comments on GitHub and Plane comments marked as coming from GitHub are skipped.
+This does not depend on which Plane user owns the API token.
+
+Missed GitHub webhooks are caught up by the periodic refresh. Plane retries its own failed deliveries.
 
 ## Webhooks during local development
 

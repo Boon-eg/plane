@@ -63,9 +63,9 @@ test("config: refuses weak or missing secrets", () => {
   assert.throws(() => loadConfig({ ...good, SESSION_SECRET: "" }), /SESSION_SECRET/);
 });
 
-test("manifest: read-only permissions, URLs under the base path, no webhook on localhost", () => {
+test("manifest: least permissions (issues is the only write), URLs under the base path, no webhook on localhost", () => {
   const local = buildManifest(makeConfig(), "acme") as any;
-  assert.deepEqual(local.default_permissions, { metadata: "read", pull_requests: "read" });
+  assert.deepEqual(local.default_permissions, { metadata: "read", pull_requests: "read", issues: "write" });
   assert.equal(local.public, false);
   assert.equal(local.redirect_url, "http://localhost:3100/integrations/github/github/app/callback");
   assert.equal(local.setup_url, "http://localhost:3100/integrations/github/github/install/callback");
@@ -78,7 +78,7 @@ test("manifest: read-only permissions, URLs under the base path, no webhook on l
   const hosted = buildManifest(makeConfig({ PUBLIC_ORIGIN: "https://plane.example.com" }), "acme") as any;
   assert.equal(hosted.hook_attributes.active, true);
   assert.equal(hosted.hook_attributes.url, "https://plane.example.com/integrations/github/webhooks/github");
-  assert.deepEqual(hosted.default_events, ["pull_request"]);
+  assert.deepEqual(hosted.default_events, ["pull_request", "issues", "issue_comment"]);
 
   // Local settings page, webhook path exposed through a tunnel.
   const tunnelled = buildManifest(makeConfig({ WEBHOOK_PUBLIC_ORIGIN: "https://hooks.example.com" }), "acme") as any;
