@@ -45,6 +45,9 @@ class S3Storage(S3Boto3Storage):
         self.aws_s3_endpoint_url = os.environ.get("AWS_S3_ENDPOINT_URL") or os.environ.get("MINIO_ENDPOINT_URL")
         # Use the SIGNED_URL_EXPIRATION environment variable for the expiration time (default: 3600 seconds)
         self.signed_url_expiration = int(os.environ.get("SIGNED_URL_EXPIRATION", "3600"))
+        # Fork addition: how browsers upload. "POST" (default) is a signed form upload.
+        # "PUT" is a signed PUT, for S3-compatible stores without form uploads (Cloudflare R2).
+        self.upload_method = "PUT" if os.environ.get("AWS_S3_UPLOAD_METHOD", "").strip().upper() == "PUT" else "POST"
 
         if os.environ.get("USE_MINIO") == "1":
             # Determine protocol based on environment variable
@@ -76,6 +79,10 @@ class S3Storage(S3Boto3Storage):
         """Generate a presigned URL to upload an S3 object"""
         if expiration is None:
             expiration = self.signed_url_expiration
+
+        if self.upload_method == "PUT":
+            return self._generate_presigned_put(object_name, file_type, file_size, expiration)
+
         fields = {"Content-Type": file_type}
 
         conditions = [
@@ -117,6 +124,33 @@ class S3Storage(S3Boto3Storage):
         # Encode the filename to handle special characters
         encoded_filename = quote(filename)
         return f"{disposition}; filename*=UTF-8''{encoded_filename}"
+
+    def _generate_presigned_put(self, object_name, file_type, file_size, expiration):
+        """Fork addition: the signed-PUT counterpart of the signed form upload.
+
+        A form upload's policy allows any size up to file_size. A signed URL has no
+        policy, so the exact Content-Length is signed instead: the client declared
+        this size when asking for the URL, and a body of another size is refused.
+        The response keeps the form upload's shape, plus "method", so clients
+        that do not know about it fail loudly instead of half-working.
+        """
+        try:
+            url = self.s3_client.generate_presigned_url(
+                "put_object",
+                Params={
+                    "Bucket": self.aws_storage_bucket_name,
+                    "Key": object_name,
+                    "ContentType": file_type,
+                    "ContentLength": file_size,
+                },
+                ExpiresIn=expiration,
+                HttpMethod="PUT",
+            )
+        except ClientError as e:
+            print(f"Error generating presigned PUT URL: {e}")
+            return None
+
+        return {"url": url, "method": "PUT", "fields": {"Content-Type": file_type, "key": object_name}}
 
     def generate_presigned_url(
         self,

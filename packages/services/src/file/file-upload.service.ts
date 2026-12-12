@@ -24,20 +24,26 @@ export class FileUploadService extends APIService {
    * Uploads a file to the specified signed URL
    * @param {string} url - The URL to upload the file to
    * @param {FormData} data - The form data to upload
+   * @param {"POST" | "PUT"} method - Fork addition: "PUT" sends the file itself to a signed PUT URL
    * @returns {Promise<void>} Promise resolving to void
    * @throws {Error} If the request fails
    */
-  async uploadFile(url: string, data: FormData): Promise<void> {
+  async uploadFile(url: string, data: FormData, method: "POST" | "PUT" = "POST"): Promise<void> {
+    // oxlint-disable-next-line import/no-named-as-default-member -- CancelToken is accessed via the default export at runtime
     this.cancelSource = axios.CancelToken.source();
-    return this.post(url, data, {
-      headers: {
-        "Content-Type": "multipart/form-data",
-      },
-      cancelToken: this.cancelSource.token,
-      withCredentials: false,
-    })
+    const config = { cancelToken: this.cancelSource.token, withCredentials: false };
+    const request =
+      method === "PUT"
+        ? // The signature covers the content type, so it must be sent exactly as signed.
+          this.put(url, data.get("file") as File, {
+            ...config,
+            headers: { "Content-Type": String(data.get("Content-Type") ?? "") },
+          })
+        : this.post(url, data, { ...config, headers: { "Content-Type": "multipart/form-data" } });
+    return request
       .then((response) => response?.data)
       .catch((error) => {
+        // oxlint-disable-next-line import/no-named-as-default-member -- isCancel is accessed via the default export at runtime
         if (axios.isCancel(error)) {
           console.log(error.message);
         } else {

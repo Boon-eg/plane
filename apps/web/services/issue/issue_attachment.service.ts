@@ -58,7 +58,8 @@ export class IssueAttachmentService extends APIService {
         await this.fileUploadService.uploadFile(
           signedURLResponse.upload_data.url,
           fileUploadPayload,
-          uploadProgressHandler
+          uploadProgressHandler,
+          signedURLResponse.upload_data.method
         );
         await this.updateIssueAttachmentUploadStatus(workspaceSlug, projectId, issueId, signedURLResponse.asset_id);
         return signedURLResponse.attachment;

@@ -253,3 +253,52 @@ class TestS3StorageObjectMetadata:
 
         assert S3Storage().get_object_metadata("ws/missing.png") is None
         assert mock_log.called is logged
+
+
+@pytest.mark.unit
+class TestS3StoragePutUploads:
+    """Fork addition: signed PUT uploads for stores without form uploads (Cloudflare R2)"""
+
+    ENV = {
+        "AWS_ACCESS_KEY_ID": "test-key",
+        "AWS_SECRET_ACCESS_KEY": "test-secret",
+        "AWS_S3_BUCKET_NAME": "test-bucket",
+        "AWS_REGION": "auto",
+        "AWS_S3_ENDPOINT_URL": "https://account.r2.cloudflarestorage.com",
+    }
+
+    @patch.dict(os.environ, ENV, clear=True)
+    def test_form_upload_is_the_default(self):
+        storage = S3Storage()
+        assert storage.upload_method == "POST"
+        upload = storage.generate_presigned_post("test-object", "image/png", 1024)
+        assert "method" not in upload
+        assert "policy" in upload["fields"]
+
+    @patch.dict(os.environ, {**ENV, "AWS_S3_UPLOAD_METHOD": "put"}, clear=True)
+    def test_put_upload_signs_type_and_exact_size(self):
+        from urllib.parse import parse_qs, urlparse
+
+        storage = S3Storage()
+        upload = storage.generate_presigned_post("abc-photo.png", "image/png", 1024)
+
+        assert upload["method"] == "PUT"
+        assert upload["fields"] == {"Content-Type": "image/png", "key": "abc-photo.png"}
+        url = urlparse(upload["url"])
+        assert url.netloc == "account.r2.cloudflarestorage.com"
+        assert url.path == "/test-bucket/abc-photo.png"
+        query = parse_qs(url.query)
+        # the content type and the declared size are part of the signature
+        assert query["X-Amz-SignedHeaders"] == ["content-length;content-type;host"]
+        assert query["X-Amz-Expires"] == ["3600"]
+        # a different declared size gives a different signature
+        other = storage.generate_presigned_post("abc-photo.png", "image/png", 2048)
+        assert parse_qs(urlparse(other["url"]).query)["X-Amz-Signature"] != query["X-Amz-Signature"]
+
+    @patch.dict(os.environ, {**ENV, "AWS_S3_UPLOAD_METHOD": "PUT", "SIGNED_URL_EXPIRATION": "60"}, clear=True)
+    def test_put_upload_uses_configured_expiration(self):
+        from urllib.parse import parse_qs, urlparse
+
+        storage = S3Storage()
+        upload = storage.generate_presigned_post("test-object", "image/png", 10)
+        assert parse_qs(urlparse(upload["url"]).query)["X-Amz-Expires"] == ["60"]

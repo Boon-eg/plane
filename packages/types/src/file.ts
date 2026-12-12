@@ -25,14 +25,18 @@ export type TFileSignedURLResponse = {
   asset_url: string;
   upload_data: {
     url: string;
+    // Fork addition: "PUT" when the storage takes a signed PUT instead of a form upload
+    // (AWS_S3_UPLOAD_METHOD=PUT on the API, for Cloudflare R2). Absent means a form POST.
+    method?: "POST" | "PUT";
     fields: {
       "Content-Type": string;
       key: string;
-      "x-amz-algorithm": string;
-      "x-amz-credential": string;
-      "x-amz-date": string;
-      policy: string;
-      "x-amz-signature": string;
+      // present for form uploads only
+      "x-amz-algorithm"?: string;
+      "x-amz-credential"?: string;
+      "x-amz-date"?: string;
+      policy?: string;
+      "x-amz-signature"?: string;
     };
   };
 };
