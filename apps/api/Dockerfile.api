@@ -35,10 +35,12 @@ RUN apk add --no-cache --upgrade \
 
 COPY pyproject.toml uv.lock ./
 RUN apk add --no-cache libffi-dev
-# uv is bind-mounted for this step only, so the binary never ships in the image.
+# Fork change: upstream bind-mounts uv for this step (--mount=from=uv), which
+# Railway's image builder rejects. It is copied in and deleted in the same step
+# instead, so it is still absent from the final filesystem.
 # --inexact keeps the base image's own packages (pip) in place.
-RUN --mount=from=uv,source=/uv,target=/bin/uv \
-    apk add --no-cache --virtual .build-deps \
+COPY --from=uv /uv /bin/uv
+RUN apk add --no-cache --virtual .build-deps \
     "bash~=5.3" \
     "g++" \
     "gcc" \
@@ -53,7 +55,7 @@ RUN --mount=from=uv,source=/uv,target=/bin/uv \
     && \
     apk del .build-deps \
     && \
-    rm -rf /var/cache/apk/*
+    rm -rf /var/cache/apk/* /bin/uv
 
 # pip is build tooling only; uv installed everything above and nothing installs
 # at runtime. The base image's pip (25.0.1) vendors a certifi that still trusts
