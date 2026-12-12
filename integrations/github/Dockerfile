@@ -11,11 +11,12 @@ RUN pnpm install --prod --frozen-lockfile
 
 COPY src ./src
 
-# The SQLite database lives on a volume so it survives container replacement.
+# The SQLite database lives in /data: mount a volume there so it survives
+# container replacement. There is no VOLUME instruction because Railway's image
+# builder rejects it; the volume is declared where the service is run.
 RUN mkdir -p /data && chown node:node /data
 ENV DATABASE_PATH=/data/integration.db
 ENV HOST=0.0.0.0
-VOLUME ["/data"]
 
 USER node
 EXPOSE 3100
