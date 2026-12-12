@@ -48,6 +48,13 @@ export interface World {
   installations: Map<number, { login: string; selection: string; suspended: boolean }>;
   repos: Map<number, Array<{ id: number; full_name: string; private: boolean }>>;
   projects: Array<{ id: string; name: string; identifier: string }>;
+  /** Plane work items by readable id, e.g. "BOON-12". */
+  workItems: Map<string, { id: string; project: string }>;
+  /** Links on each Plane work item, by work item id. */
+  links: Map<string, Array<{ id: string; url: string; title: string }>>;
+  /** Raw pull requests as GitHub's REST API returns them, by repository full name. */
+  pulls: Map<string, Array<Record<string, unknown>>>;
+  nextLinkId: number;
   planeDown: boolean;
   githubDown: boolean;
   calls: string[];
@@ -78,6 +85,13 @@ export function makeWorld(): World {
       { id: "p-1", name: "Boon", identifier: "BOON" },
       { id: "p-2", name: "Ops", identifier: "OPS" },
     ],
+    workItems: new Map([
+      ["BOON-12", { id: "wi-12", project: "p-1" }],
+      ["BOON-13", { id: "wi-13", project: "p-1" }],
+    ]),
+    links: new Map(),
+    pulls: new Map(),
+    nextLinkId: 1,
     planeDown: false,
     githubDown: false,
     calls: [],
@@ -100,6 +114,40 @@ export function makeFetch(world: World): FetchLike {
       if (headers.get("x-api-key") !== PLANE_TOKEN) return json({ detail: "bad token" }, 403);
       if (url.pathname === "/api/v1/workspaces/boon/projects/") {
         return json({ results: world.projects, next_cursor: "100:1:0", next_page_results: false });
+      }
+      let p: RegExpMatchArray | null;
+      if ((p = url.pathname.match(/^\/api\/v1\/workspaces\/boon\/work-items\/([A-Za-z]+)-(\d+)\/$/))) {
+        const item = world.workItems.get(`${p[1]!.toUpperCase()}-${p[2]}`);
+        return item ? json({ id: item.id, project: item.project, name: "A work item" }) : json({}, 404);
+      }
+      if (
+        (p = url.pathname.match(
+          /^\/api\/v1\/workspaces\/boon\/projects\/([^/]+)\/work-items\/([^/]+)\/links\/(?:([^/]+)\/)?$/
+        ))
+      ) {
+        const [, projectId, itemId, linkId] = p;
+        const item = [...world.workItems.values()].find((w) => w.id === itemId && w.project === projectId);
+        if (!item) return json({}, 404);
+        const links = world.links.get(itemId!) ?? [];
+        world.links.set(itemId!, links);
+        if (!linkId && method === "GET") return json({ results: links, next_page_results: false });
+        if (!linkId && method === "POST") {
+          const body = JSON.parse(String(init.body)) as { title: string; url: string };
+          if (links.some((l) => l.url === body.url)) return json({ error: "URL already exists for this Issue" }, 400);
+          const link = { id: `link-${world.nextLinkId++}`, url: body.url, title: body.title };
+          links.push(link);
+          return json(link, 201);
+        }
+        const index = links.findIndex((l) => l.id === linkId);
+        if (index < 0) return json({}, 404);
+        if (method === "PATCH") {
+          links[index]!.title = (JSON.parse(String(init.body)) as { title: string }).title;
+          return json(links[index]);
+        }
+        if (method === "DELETE") {
+          links.splice(index, 1);
+          return new Response(null, { status: 204 });
+        }
       }
       return json({}, 404);
     }
@@ -148,6 +196,12 @@ export function makeFetch(world: World): FetchLike {
       if ((m = url.pathname.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && method === "POST") {
         if (!world.installations.has(Number(m[1]))) return json({ message: "Not Found" }, 404);
         return json({ token: `inst-token-${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if ((m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/pulls$/))) {
+        const all = [...(world.pulls.get(m[1]!) ?? [])];
+        const wanted = url.searchParams.get("state") === "open" ? all.filter((pr) => pr.state === "open") : all;
+        wanted.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+        return json(url.searchParams.get("page") === "1" ? wanted : []);
       }
       if (url.pathname === "/installation/repositories") {
         const id = Number(auth.replace("inst-token-", ""));

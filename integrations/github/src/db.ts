@@ -80,6 +80,29 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pull_requests (
+  repo_id           INTEGER NOT NULL,
+  number            INTEGER NOT NULL,
+  title             TEXT NOT NULL,
+  state             TEXT NOT NULL,
+  html_url          TEXT NOT NULL,
+  remote_updated_at TEXT NOT NULL,
+  synced_at         TEXT NOT NULL,
+  PRIMARY KEY (repo_id, number)
+);
+CREATE TABLE IF NOT EXISTS pr_links (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_id          INTEGER NOT NULL,
+  number           INTEGER NOT NULL,
+  sequence_id      INTEGER NOT NULL,
+  plane_project_id TEXT NOT NULL,
+  plane_issue_id   TEXT NOT NULL,
+  plane_link_id    TEXT NOT NULL,
+  link_title       TEXT NOT NULL,
+  dismissed        INTEGER NOT NULL DEFAULT 0,
+  created_at       TEXT NOT NULL,
+  UNIQUE (repo_id, number, sequence_id)
+);
 `;
 
 export type InstallationStatus = "active" | "suspended" | "removed";
@@ -131,6 +154,34 @@ export interface Mapping {
   stateAutomation: boolean;
   issueSync: boolean;
   status: MappingStatus;
+}
+
+export interface StoredPullRequest {
+  repoId: number;
+  number: number;
+  title: string;
+  state: string;
+  htmlUrl: string;
+  remoteUpdatedAt: string;
+}
+
+/** A link this service created on a Plane work item for a pull request. */
+export interface PrLink {
+  id: number;
+  repoId: number;
+  number: number;
+  sequenceId: number;
+  planeProjectId: string;
+  planeIssueId: string;
+  planeLinkId: string;
+  linkTitle: string;
+  /** The link was deleted in Plane by a person; it is not created again. */
+  dismissed: boolean;
+}
+
+export interface LinkedPullRequestRow extends StoredPullRequest {
+  repoFullName: string;
+  workItems: string[];
 }
 
 export interface WebhookEventRow {
@@ -516,6 +567,124 @@ export class Store {
       .prepare("SELECT at, source, summary FROM failures ORDER BY id DESC LIMIT ?")
       .all(limit) as Row[];
     return rows.map((r) => ({ at: String(r.at), source: String(r.source), summary: String(r.summary) }));
+  }
+
+  // ---- Pull requests and the links made for them -------------------------
+
+  getMappingByRepo(repoId: number): Mapping | null {
+    const r = this.db
+      .prepare(
+        "SELECT m.*, r.full_name FROM mappings m LEFT JOIN repositories r ON r.repo_id = m.repo_id WHERE m.repo_id = ?"
+      )
+      .get(repoId) as Row | undefined;
+    return r ? this.toMapping(r) : null;
+  }
+
+  getPullRequest(repoId: number, number: number): StoredPullRequest | null {
+    const r = this.db.prepare("SELECT * FROM pull_requests WHERE repo_id = ? AND number = ?").get(repoId, number) as
+      | Row
+      | undefined;
+    return r ? this.toPullRequest(r) : null;
+  }
+
+  upsertPullRequest(pr: StoredPullRequest): void {
+    this.db
+      .prepare(
+        `INSERT INTO pull_requests (repo_id, number, title, state, html_url, remote_updated_at, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, state = excluded.state,
+           html_url = excluded.html_url, remote_updated_at = excluded.remote_updated_at, synced_at = excluded.synced_at`
+      )
+      .run(pr.repoId, pr.number, pr.title, pr.state, pr.htmlUrl, pr.remoteUpdatedAt, this.ts());
+  }
+
+  private toPullRequest(r: Row): StoredPullRequest {
+    return {
+      repoId: Number(r.repo_id),
+      number: Number(r.number),
+      title: String(r.title),
+      state: String(r.state),
+      htmlUrl: String(r.html_url),
+      remoteUpdatedAt: String(r.remote_updated_at),
+    };
+  }
+
+  listPrLinks(repoId: number, number: number): PrLink[] {
+    const rows = this.db
+      .prepare("SELECT * FROM pr_links WHERE repo_id = ? AND number = ? ORDER BY sequence_id")
+      .all(repoId, number) as Row[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      repoId: Number(r.repo_id),
+      number: Number(r.number),
+      sequenceId: Number(r.sequence_id),
+      planeProjectId: String(r.plane_project_id),
+      planeIssueId: String(r.plane_issue_id),
+      planeLinkId: String(r.plane_link_id),
+      linkTitle: String(r.link_title),
+      dismissed: Number(r.dismissed) === 1,
+    }));
+  }
+
+  savePrLink(link: Omit<PrLink, "id" | "dismissed">): void {
+    this.db
+      .prepare(
+        `INSERT INTO pr_links (repo_id, number, sequence_id, plane_project_id, plane_issue_id, plane_link_id, link_title, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repo_id, number, sequence_id) DO UPDATE SET plane_project_id = excluded.plane_project_id,
+           plane_issue_id = excluded.plane_issue_id, plane_link_id = excluded.plane_link_id,
+           link_title = excluded.link_title, dismissed = 0`
+      )
+      .run(
+        link.repoId,
+        link.number,
+        link.sequenceId,
+        link.planeProjectId,
+        link.planeIssueId,
+        link.planeLinkId,
+        link.linkTitle,
+        this.ts()
+      );
+  }
+
+  setPrLinkTitle(id: number, title: string): void {
+    this.db.prepare("UPDATE pr_links SET link_title = ? WHERE id = ?").run(title, id);
+  }
+
+  dismissPrLink(id: number): void {
+    this.db.prepare("UPDATE pr_links SET dismissed = 1 WHERE id = ?").run(id);
+  }
+
+  deletePrLink(id: number): void {
+    this.db.prepare("DELETE FROM pr_links WHERE id = ?").run(id);
+  }
+
+  /** Pull requests that have at least one live link, most recently synced first. */
+  recentLinkedPullRequests(limit = 15): LinkedPullRequestRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.*, r.full_name, m.plane_project_identifier AS identifier,
+                group_concat(l.sequence_id) AS sequences
+         FROM pull_requests p
+         JOIN pr_links l ON l.repo_id = p.repo_id AND l.number = p.number AND l.dismissed = 0
+         LEFT JOIN repositories r ON r.repo_id = p.repo_id
+         LEFT JOIN mappings m ON m.repo_id = p.repo_id
+         GROUP BY p.repo_id, p.number
+         ORDER BY p.synced_at DESC
+         LIMIT ?`
+      )
+      .all(limit) as Row[];
+    return rows.map((r) =>
+      Object.assign(this.toPullRequest(r), {
+        repoFullName: String(r.full_name ?? `repository ${String(r.repo_id)}`),
+        workItems: String(r.sequences ?? "")
+          .split(",")
+          .filter(Boolean)
+          .map(Number)
+          .toSorted((a, b) => a - b)
+          .map((n) => `${String(r.identifier ?? "?")}-${n}`),
+      })
+    );
   }
 
   setMeta(key: string, value: string): void {

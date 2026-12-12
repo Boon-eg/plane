@@ -106,8 +106,9 @@ export function createApp(deps: Deps): Hono<Env> {
 
   app.post("/webhooks/github", async (c) => {
     const rawBody = Buffer.from(await c.req.arrayBuffer());
-    const result = handleGithubWebhook(
+    const result = await handleGithubWebhook(
       store,
+      plane,
       {
         signature: c.req.header("x-hub-signature-256"),
         delivery: c.req.header("x-github-delivery"),
@@ -185,6 +186,7 @@ export function createApp(deps: Deps): Hono<Env> {
         lastReconcileAt: store.getMeta("last_reconcile_at"),
         failures: store.recentFailures(),
         deliveries: store.recentDeliveries(),
+        linkedPullRequests: store.recentLinkedPullRequests(),
       })
     );
   });

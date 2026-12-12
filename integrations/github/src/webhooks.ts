@@ -6,6 +6,9 @@
 
 import { verifyGithubSignature } from "./crypto.ts";
 import type { Store } from "./db.ts";
+import { toPullRequest } from "./github.ts";
+import type { PlaneClient } from "./plane.ts";
+import { syncPullRequest } from "./prlinks.ts";
 
 export interface WebhookResult {
   status: 200 | 400 | 401 | 500 | 503;
@@ -18,18 +21,23 @@ interface RepoPayload {
   private: boolean;
 }
 
+/** Pull request actions that can change which work items a pull request names, or its state. */
+const PR_ACTIONS = new Set(["opened", "edited", "reopened", "closed", "ready_for_review", "converted_to_draft"]);
+
 /**
- * Handles one GitHub webhook delivery. This stage reacts to changes in the
- * installation itself; pull request and issue events are recorded and ignored
- * until the stages that use them are built.
+ * Handles one GitHub webhook delivery: changes to the installation itself,
+ * and pull requests in repositories linked to a Plane project.
  *
  * Safe to call twice with the same delivery: the second call changes nothing.
+ * A delivery that failed (for example because Plane was unreachable) answers
+ * 500 and may be redelivered; the periodic catch-up covers it otherwise.
  */
-export function handleGithubWebhook(
+export async function handleGithubWebhook(
   store: Store,
+  plane: PlaneClient,
   headers: { signature?: string; delivery?: string; event?: string },
   rawBody: Buffer
-): WebhookResult {
+): Promise<WebhookResult> {
   const secrets = store.getAppSecrets();
   if (!secrets || !secrets.webhookSecret) return { status: 503, outcome: "no_app" };
 
@@ -52,7 +60,10 @@ export function handleGithubWebhook(
   }
 
   try {
-    const outcome = apply(store, headers.event, action, payload);
+    const outcome =
+      headers.event === "pull_request"
+        ? await applyPullRequest(store, plane, action, payload)
+        : apply(store, headers.event, action, payload);
     store.setDeliveryOutcome(headers.delivery, outcome);
     return { status: 200, outcome };
   } catch (error) {
@@ -61,6 +72,43 @@ export function handleGithubWebhook(
     store.recordFailure("github-webhook", `${headers.event}.${action}: ${message}`);
     return { status: 500, outcome: "error" };
   }
+}
+
+async function applyPullRequest(
+  store: Store,
+  plane: PlaneClient,
+  action: string,
+  payload: Record<string, any>
+): Promise<string> {
+  if (!PR_ACTIONS.has(action)) return "ignored";
+
+  // Same trust rule as below: only installations that went through the
+  // verified setup flow, and only repositories they were granted.
+  const installation = store.getInstallation(Number(payload.installation?.id));
+  if (!installation) return "ignored_unknown_installation";
+  if (installation.status !== "active") return "ignored_installation_inactive";
+  const repo = store.getRepository(Number(payload.repository?.id));
+  if (!repo || repo.installationId !== installation.installationId || repo.status !== "granted") {
+    return "ignored_unknown_repository";
+  }
+
+  const mapping = store.getMappingByRepo(repo.repoId);
+  if (!mapping) return "ignored_not_linked";
+  if (mapping.status !== "active") return "ignored_link_paused";
+  if (!mapping.prLinking) return "ignored_pr_linking_off";
+  if (!plane.configured) return "ignored_plane_not_configured";
+
+  const pr = toPullRequest(payload.pull_request);
+  if (!pr) return "ignored_bad_payload";
+
+  const r = await syncPullRequest(store, plane, mapping, pr);
+  const parts = [
+    r.created ? `${r.created} linked` : "",
+    r.updated ? `${r.updated} updated` : "",
+    r.removed ? `${r.removed} removed` : "",
+    r.unknown ? `${r.unknown} unknown work item` : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(", ") : "no work item named";
 }
 
 function apply(store: Store, event: string, action: string, payload: Record<string, any>): string {

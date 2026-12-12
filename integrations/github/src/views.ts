@@ -7,7 +7,15 @@
 import { html, raw } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
 
-import type { FailureRow, GithubAppRecord, Installation, Mapping, Repository, WebhookEventRow } from "./db.ts";
+import type {
+  FailureRow,
+  GithubAppRecord,
+  Installation,
+  LinkedPullRequestRow,
+  Mapping,
+  Repository,
+  WebhookEventRow,
+} from "./db.ts";
 import type { PlaneProject } from "./plane.ts";
 
 // Server-rendered pages. Every interpolated value goes through hono/html,
@@ -151,6 +159,7 @@ export interface DashboardData {
   lastReconcileAt: string | null;
   failures: FailureRow[];
   deliveries: WebhookEventRow[];
+  linkedPullRequests: LinkedPullRequestRow[];
 }
 
 export function dashboardPage(d: DashboardData): Markup {
@@ -320,9 +329,34 @@ export function dashboardPage(d: DashboardData): Markup {
           )}
         </table>
         <p class="muted" style="margin-top:12px">
-          Feature choices are stored now. Pull request linking, state rules and issue sync start working as each is
-          released; this stage only sets up the connection.
+          With PR linking on, a pull request that names a work item of the linked project in its branch, title or
+          description (for example <code>${d.mappings[0]?.planeProjectIdentifier ?? "ABC"}-12</code>) is added to that
+          work item as a link, and the link's title follows the pull request's state. State rules and issue sync are
+          stored but not active yet.
         </p>`
+    }
+  </section>`;
+
+  const prSection = html`<section>
+    <h2>Linked pull requests</h2>
+    ${
+      d.linkedPullRequests.length === 0
+        ? html`<p class="muted">No pull request has been linked to a work item yet.</p>`
+        : html`<table>
+            <tr>
+              <th>Pull request</th>
+              <th>State</th>
+              <th>Work items</th>
+            </tr>
+            ${d.linkedPullRequests.map(
+              (pr) =>
+                html`<tr>
+                  <td><a href="${pr.htmlUrl}" rel="noreferrer">${pr.repoFullName}#${pr.number}</a> ${pr.title}</td>
+                  <td>${pr.state}</td>
+                  <td>${pr.workItems.join(", ")}</td>
+                </tr>`
+            )}
+          </table>`
     }
   </section>`;
 
@@ -391,6 +425,6 @@ export function dashboardPage(d: DashboardData): Markup {
           <button type="submit">Sign out</button>
         </form>
       </header>
-      ${flash(d.msg)} ${planeSection} ${appSection} ${installSection} ${mappingSection} ${healthSection}`
+      ${flash(d.msg)} ${planeSection} ${appSection} ${installSection} ${mappingSection} ${prSection} ${healthSection}`
   );
 }

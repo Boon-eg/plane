@@ -12,11 +12,33 @@ integration.
 | Stage                    | What it does                                                                                                      | State                                                                       |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
 | 1. Connect and configure | Create the GitHub App, install it on an organization, link repositories to Plane projects, show connection health | Built; automated tests pass; not yet run against a real GitHub organization |
-| 2. Pull request linking  | Link a PR to the work item its branch, title or body names                                                        | Not built                                                                   |
+| 2. Pull request linking  | Link a PR to the work item its branch, title or body names                                                        | Built; automated tests pass                                                 |
 | 3. State automation      | Move work items between states on PR events                                                                       | Not built                                                                   |
 | 4. Issue sync            | Two-way sync of issues and comments                                                                               | Not built                                                                   |
 
-The feature checkboxes on the settings page are stored now and take effect as stages 2 to 4 are built.
+The "State rules" and "Issue sync" checkboxes on the settings page are stored now and take effect as stages 3 and 4
+are built.
+
+## Pull request linking
+
+With "PR linking" on for a repository, a pull request that names a work item of the linked project is added to that work
+item as a link.
+
+- **What counts as naming a work item:** the project's identifier, a dash and a number (`BOON-12`), in the branch name,
+  the title or the description. Case is ignored, so the branch `boon-12-fix-login` works. Only the project linked to
+  that repository is considered, and at most 10 work items per pull request.
+- **The link's title** shows the state, for example `[Open] Boon-eg/app#7: Fix login`, and changes to `[Draft]`,
+  `[Merged]` or `[Closed]` as the pull request does.
+- **Editing the pull request** adds links for newly named work items and removes links for ones no longer named.
+- **A link you delete in Plane stays deleted.** The integration does not put it back.
+- **A link you added by hand** with the same address is adopted and retitled, not duplicated.
+- **A reference to a work item that does not exist** is ignored. If the work item is created later, the link appears the
+  next time the pull request changes.
+- **Missed webhooks:** each refresh reads pull requests updated since the previous one and syncs any it has not seen.
+  The first refresh for a repository looks at its open pull requests only.
+
+It needs the GitHub App to deliver `pull_request` events, which means a public webhook address (see below). Without
+one it falls back to the refresh alone, with a delay of up to the refresh interval.
 
 ## How it stays out of the way of upstream Plane
 

@@ -317,7 +317,7 @@ test("webhook: an unknown installation and unrelated events are ignored", async 
   assert.deepEqual(await unknown.json(), { outcome: "ignored_unknown_installation" });
   assert.equal(h.store.getRepository(77), null, "a webhook cannot introduce an unverified installation");
 
-  const pr = await h.signedWebhook("pull_request", "x-2", { action: "opened", installation: { id: 501 } });
+  const pr = await h.signedWebhook("pull_request", "x-2", { action: "labeled", installation: { id: 501 } });
   assert.deepEqual(await pr.json(), { outcome: "ignored" });
   const ping = await h.signedWebhook("ping", "x-3", { zen: "ok" });
   assert.deepEqual(await ping.json(), { outcome: "ok" });

@@ -29,6 +29,18 @@ export interface PlaneProject {
   identifier: string;
 }
 
+export interface PlaneWorkItem {
+  id: string;
+  projectId: string;
+  name: string;
+}
+
+export interface PlaneLink {
+  id: string;
+  url: string;
+  title: string;
+}
+
 interface Page<T> {
   results?: T[];
   next_cursor?: string;
@@ -48,25 +60,39 @@ export class PlaneClient {
     return this.config.planeApiToken !== "";
   }
 
-  private async get<T>(path: string): Promise<T> {
+  /** Performs a request under the workspace. Returns null for a 204. */
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     if (!this.configured) throw new PlaneError(0, "PLANE_API_TOKEN is not set");
     const url = `${this.config.planeBaseUrl}/api/v1/workspaces/${encodeURIComponent(this.config.planeWorkspaceSlug)}${path}`;
+    const headers: Record<string, string> = { "X-Api-Key": this.config.planeApiToken, Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     const response = await this.fetchImpl(url, {
-      headers: { "X-Api-Key": this.config.planeApiToken, Accept: "application/json" },
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
       const hint =
         response.status === 401 || response.status === 403
-          ? "the API token was rejected"
+          ? "the API token was rejected, or its user may not do this"
           : response.status === 404
-            ? "workspace not found, or the token's user is not a member of it"
+            ? "not found, or the token's user is not a member"
             : response.status === 429
               ? "rate limited by Plane"
               : response.statusText;
-      throw new PlaneError(response.status, `Plane GET ${path} failed: ${response.status} (${hint})`);
+      const detail = response.status === 400 ? await response.text().catch(() => "") : "";
+      throw new PlaneError(
+        response.status,
+        `Plane ${method} ${path} failed: ${response.status} (${hint})${detail ? ` ${detail.slice(0, 200)}` : ""}`
+      );
     }
+    if (response.status === 204) return null as T;
     return (await response.json()) as T;
+  }
+
+  private get<T>(path: string): Promise<T> {
+    return this.request<T>("GET", path);
   }
 
   async listProjects(): Promise<PlaneProject[]> {
@@ -83,5 +109,63 @@ export class PlaneClient {
       cursor = body.next_cursor;
     }
     return projects;
+  }
+
+  // ---- Work items and their links ---------------------------------------
+  // Verified against Plane v1.5.1: apps/api/plane/api/urls/work_item.py,
+  // views/issue.py (IssueLink*APIEndpoint) and serializers/issue.py. A link
+  // takes a title (255 characters at most) and a URL; Plane rejects a second
+  // link with the same URL on the same work item with a 400.
+
+  /** Looks up a work item by its readable id, e.g. BOON-12. Null when it does not exist. */
+  async getWorkItem(projectIdentifier: string, sequenceId: number): Promise<PlaneWorkItem | null> {
+    try {
+      const r = await this.get<Record<string, any>>(
+        `/work-items/${encodeURIComponent(projectIdentifier)}-${sequenceId}/`
+      );
+      const project = typeof r.project === "object" && r.project !== null ? r.project.id : r.project;
+      return { id: String(r.id), projectId: String(project ?? ""), name: String(r.name ?? "") };
+    } catch (error) {
+      if (error instanceof PlaneError && error.status === 404) return null;
+      throw error;
+    }
+  }
+
+  private linksPath(projectId: string, workItemId: string): string {
+    return `/projects/${encodeURIComponent(projectId)}/work-items/${encodeURIComponent(workItemId)}/links/`;
+  }
+
+  async listLinks(projectId: string, workItemId: string): Promise<PlaneLink[]> {
+    const body = await this.get<Page<Record<string, unknown>> | Array<Record<string, unknown>>>(
+      `${this.linksPath(projectId, workItemId)}?per_page=100`
+    );
+    const results = Array.isArray(body) ? body : (body.results ?? []);
+    return results.map((l) => ({ id: String(l.id), url: String(l.url), title: String(l.title ?? "") }));
+  }
+
+  async createLink(projectId: string, workItemId: string, link: { title: string; url: string }): Promise<PlaneLink> {
+    const r = await this.request<Record<string, unknown>>("POST", this.linksPath(projectId, workItemId), link);
+    return { id: String(r.id), url: String(r.url), title: String(r.title ?? "") };
+  }
+
+  /** Returns false when the link no longer exists. */
+  async updateLinkTitle(projectId: string, workItemId: string, linkId: string, title: string): Promise<boolean> {
+    try {
+      await this.request("PATCH", `${this.linksPath(projectId, workItemId)}${encodeURIComponent(linkId)}/`, { title });
+      return true;
+    } catch (error) {
+      if (error instanceof PlaneError && error.status === 404) return false;
+      throw error;
+    }
+  }
+
+  /** Deleting a link that is already gone counts as done. */
+  async deleteLink(projectId: string, workItemId: string, linkId: string): Promise<void> {
+    try {
+      await this.request("DELETE", `${this.linksPath(projectId, workItemId)}${encodeURIComponent(linkId)}/`);
+    } catch (error) {
+      if (error instanceof PlaneError && error.status === 404) return;
+      throw error;
+    }
   }
 }

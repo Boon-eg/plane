@@ -42,6 +42,38 @@ export interface GithubInstallation {
   suspended: boolean;
 }
 
+export type PullRequestState = "draft" | "open" | "merged" | "closed";
+
+export interface GithubPullRequest {
+  number: number;
+  title: string;
+  body: string;
+  headRef: string;
+  htmlUrl: string;
+  state: PullRequestState;
+  updatedAt: string;
+}
+
+/** Reads a pull request from either a webhook payload or the REST API. Null if it is not usable. */
+export function toPullRequest(raw: unknown): GithubPullRequest | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, any>;
+  const number = Number(r.number);
+  const htmlUrl = typeof r.html_url === "string" ? r.html_url : "";
+  if (!Number.isSafeInteger(number) || number <= 0 || !htmlUrl.startsWith("https://")) return null;
+  const merged = Boolean(r.merged) || Boolean(r.merged_at);
+  const state: PullRequestState = merged ? "merged" : r.state === "closed" ? "closed" : r.draft ? "draft" : "open";
+  return {
+    number,
+    title: String(r.title ?? ""),
+    body: String(r.body ?? ""),
+    headRef: String(r.head?.ref ?? ""),
+    htmlUrl,
+    state,
+    updatedAt: String(r.updated_at ?? ""),
+  };
+}
+
 export interface GithubRepo {
   repoId: number;
   fullName: string;
@@ -251,5 +283,26 @@ export class GithubClient {
       if (r.repositories.length < 100) break;
     }
     return repos;
+  }
+
+  /**
+   * One page of a repository's pull requests, most recently updated first.
+   * `state` is "open" for a first backfill and "all" when catching up.
+   */
+  async listPullRequests(
+    appId: number,
+    pem: string,
+    installationId: number,
+    fullName: string,
+    state: "open" | "all",
+    page: number
+  ): Promise<GithubPullRequest[]> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const path = fullName.split("/").map(encodeURIComponent).join("/");
+    const raw = await this.api<unknown[]>(
+      `/repos/${path}/pulls?state=${state}&sort=updated&direction=desc&per_page=100&page=${page}`,
+      token
+    );
+    return raw.map(toPullRequest).filter((pr): pr is GithubPullRequest => pr !== null);
   }
 }

@@ -10,6 +10,7 @@
 import type { Store } from "./db.ts";
 import { GithubError, type GithubClient } from "./github.ts";
 import type { PlaneClient } from "./plane.ts";
+import { catchUpPullRequests } from "./prlinks.ts";
 
 export interface ReconcileResult {
   githubOk: boolean;
@@ -78,6 +79,10 @@ export async function reconcile(store: Store, github: GithubClient, plane: Plane
   // With Plane unreachable, planeProjectIds stays null and no mapping is
   // flagged as "project missing" on the strength of an outage.
   store.recomputeMappingStatuses(planeProjectIds);
+
+  // Pull requests whose webhook was missed. Skipped during an outage on either
+  // side, so a half-reachable setup does not produce half-made links.
+  if (githubOk && planeOk) errors.push(...(await catchUpPullRequests(store, github, plane)));
   store.setMeta("last_reconcile_at", new Date().toISOString());
   return { githubOk, planeOk, errors };
 }
