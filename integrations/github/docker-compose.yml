@@ -1,0 +1,21 @@
+# Runs the integration next to a local Plane install, without touching Plane's
+# own compose file or network. Start: docker compose up -d --build
+services:
+  github-integration:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Plane's proxy listens on the host's loopback; reach it through the host.
+      PLANE_BASE_URL: ${PLANE_BASE_URL_IN_DOCKER:-http://host.docker.internal}
+      DATABASE_PATH: /data/integration.db
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Loopback only: nothing outside this machine can reach it.
+      - "127.0.0.1:${PORT:-3100}:${PORT:-3100}"
+    volumes:
+      - github_integration_data:/data
+
+volumes:
+  github_integration_data:

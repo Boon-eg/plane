@@ -1,0 +1,5 @@
+# This folder is its own pnpm root on purpose: it is not a member of the Plane
+# monorepo workspace, so it never touches the root pnpm-lock.yaml and upstream
+# rebases cannot conflict with it.
+packages:
+  - "."

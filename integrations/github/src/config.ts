@@ -1,0 +1,91 @@
+/**
+ * Copyright (c) 2023-present Plane Software, Inc. and contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * See the LICENSE file for details.
+ */
+
+export interface Config {
+  port: number;
+  /** Path prefix the service is served under, e.g. "/integrations/github". No trailing slash. */
+  basePath: string;
+  /** Public origin users and GitHub reach the service at, e.g. "https://plane.example.com". */
+  publicOrigin: string;
+  databasePath: string;
+  /** 32-byte key, hex encoded, used to encrypt GitHub App secrets at rest. */
+  encryptionKey: Buffer;
+  sessionSecret: string;
+  setupSecret: string;
+  planeBaseUrl: string;
+  planeWorkspaceSlug: string;
+  planeApiToken: string;
+  githubApiUrl: string;
+  githubWebUrl: string;
+  defaultGithubOrg: string;
+  /** Whether GitHub can deliver webhooks to publicOrigin. Off for localhost. */
+  webhooksEnabled: boolean;
+  reconcileIntervalSeconds: number;
+}
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+export function isLocalOrigin(origin: string): boolean {
+  const host = new URL(origin).hostname;
+  return LOCAL_HOSTS.has(host) || host.endsWith(".localhost");
+}
+
+function required(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name]?.trim();
+  if (!value) throw new Error(`Missing required environment variable ${name}`);
+  return value;
+}
+
+function normaliseBasePath(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const publicOrigin = new URL(env.PUBLIC_ORIGIN?.trim() || "http://localhost:3100").origin;
+
+  const keyHex = required(env, "ENCRYPTION_KEY");
+  if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
+    throw new Error("ENCRYPTION_KEY must be 64 hex characters (generate with: openssl rand -hex 32)");
+  }
+
+  const sessionSecret = required(env, "SESSION_SECRET");
+  const setupSecret = required(env, "SETUP_SECRET");
+  if (sessionSecret.length < 32) throw new Error("SESSION_SECRET must be at least 32 characters");
+  if (setupSecret.length < 16) throw new Error("SETUP_SECRET must be at least 16 characters");
+
+  const webhooksRaw = env.WEBHOOKS_ENABLED?.trim().toLowerCase();
+  const webhooksEnabled =
+    webhooksRaw === "true" || webhooksRaw === "1"
+      ? true
+      : webhooksRaw === "false" || webhooksRaw === "0"
+        ? false
+        : !isLocalOrigin(publicOrigin);
+
+  return {
+    port: Number(env.PORT ?? 3100),
+    basePath: normaliseBasePath(env.BASE_PATH ?? "/integrations/github"),
+    publicOrigin,
+    databasePath: env.DATABASE_PATH?.trim() || "./data/integration.db",
+    encryptionKey: Buffer.from(keyHex, "hex"),
+    sessionSecret,
+    setupSecret,
+    planeBaseUrl: (env.PLANE_BASE_URL?.trim() || "http://localhost").replace(/\/+$/, ""),
+    planeWorkspaceSlug: required(env, "PLANE_WORKSPACE_SLUG"),
+    planeApiToken: env.PLANE_API_TOKEN?.trim() ?? "",
+    githubApiUrl: (env.GITHUB_API_URL?.trim() || "https://api.github.com").replace(/\/+$/, ""),
+    githubWebUrl: (env.GITHUB_WEB_URL?.trim() || "https://github.com").replace(/\/+$/, ""),
+    defaultGithubOrg: env.GITHUB_ORG?.trim() ?? "",
+    webhooksEnabled,
+    reconcileIntervalSeconds: Math.max(30, Number(env.RECONCILE_INTERVAL_SECONDS ?? 300)),
+  };
+}
+
+/** Absolute public URL for a path inside the service. */
+export function publicUrl(config: Config, path: string): string {
+  return `${config.publicOrigin}${config.basePath}${path}`;
+}

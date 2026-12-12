@@ -1,0 +1,242 @@
+/**
+ * Copyright (c) 2023-present Plane Software, Inc. and contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * See the LICENSE file for details.
+ */
+
+import { generateKeyPairSync } from "node:crypto";
+
+import { createApp } from "../src/app.ts";
+import { loadConfig, type Config } from "../src/config.ts";
+import { hmacSha256Hex } from "../src/crypto.ts";
+import { Store } from "../src/db.ts";
+import { GithubClient, type FetchLike } from "../src/github.ts";
+import { PlaneClient } from "../src/plane.ts";
+
+export const SETUP_SECRET = "test-setup-secret-0123456789";
+export const PLANE_TOKEN = "plane_api_test_token_value";
+export const CLIENT_SECRET = "gh-client-secret-value";
+export const WEBHOOK_SECRET = "gh-webhook-secret-value";
+
+export const { privateKey: TEST_PEM } = generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
+export function makeConfig(overrides: Record<string, string> = {}): Config {
+  return loadConfig({
+    PUBLIC_ORIGIN: "http://localhost:3100",
+    BASE_PATH: "/integrations/github",
+    DATABASE_PATH: ":memory:",
+    ENCRYPTION_KEY: "ab".repeat(32),
+    SESSION_SECRET: "s".repeat(40),
+    SETUP_SECRET,
+    PLANE_BASE_URL: "http://plane.test",
+    PLANE_WORKSPACE_SLUG: "boon",
+    PLANE_API_TOKEN: PLANE_TOKEN,
+    GITHUB_ORG: "acme",
+    ...overrides,
+  });
+}
+
+/** Mutable stand-in for GitHub and Plane. Tests change it to simulate events. */
+export interface World {
+  manifestCodes: Set<string>;
+  oauthCodes: Map<string, string>; // code -> user token
+  userInstallations: Map<string, number[]>; // user token -> installation ids
+  installations: Map<number, { login: string; selection: string; suspended: boolean }>;
+  repos: Map<number, Array<{ id: number; full_name: string; private: boolean }>>;
+  projects: Array<{ id: string; name: string; identifier: string }>;
+  planeDown: boolean;
+  githubDown: boolean;
+  calls: string[];
+}
+
+export function makeWorld(): World {
+  return {
+    manifestCodes: new Set(["good-code"]),
+    oauthCodes: new Map([
+      ["owner-code", "owner-token"],
+      ["outsider-code", "outsider-token"],
+    ]),
+    userInstallations: new Map([
+      ["owner-token", [501]],
+      ["outsider-token", []],
+    ]),
+    installations: new Map([[501, { login: "acme", selection: "selected", suspended: false }]]),
+    repos: new Map([
+      [
+        501,
+        [
+          { id: 11, full_name: "acme/api", private: true },
+          { id: 12, full_name: "acme/web", private: false },
+        ],
+      ],
+    ]),
+    projects: [
+      { id: "p-1", name: "Boon", identifier: "BOON" },
+      { id: "p-2", name: "Ops", identifier: "OPS" },
+    ],
+    planeDown: false,
+    githubDown: false,
+    calls: [],
+  };
+}
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+export function makeFetch(world: World): FetchLike {
+  return async (input, init = {}) => {
+    const url = new URL(input);
+    const method = init.method ?? "GET";
+    const headers = new Headers(init.headers);
+    const auth = headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
+    world.calls.push(`${method} ${url.host}${url.pathname}`);
+
+    if (url.host === "plane.test") {
+      if (world.planeDown) return json({}, 502);
+      if (headers.get("x-api-key") !== PLANE_TOKEN) return json({ detail: "bad token" }, 403);
+      if (url.pathname === "/api/v1/workspaces/boon/projects/") {
+        return json({ results: world.projects, next_cursor: "100:1:0", next_page_results: false });
+      }
+      return json({}, 404);
+    }
+
+    if (url.host === "github.com" && url.pathname === "/login/oauth/access_token") {
+      const body = JSON.parse(String(init.body)) as { code: string; client_secret: string };
+      const token = body.client_secret === CLIENT_SECRET ? world.oauthCodes.get(body.code) : undefined;
+      return token ? json({ access_token: token }) : json({ error: "bad_verification_code" });
+    }
+
+    if (url.host === "api.github.com") {
+      if (world.githubDown) return json({ message: "Server Error" }, 500);
+      let m: RegExpMatchArray | null;
+      if ((m = url.pathname.match(/^\/app-manifests\/([^/]+)\/conversions$/)) && method === "POST") {
+        if (!world.manifestCodes.delete(m[1]!)) return json({ message: "Not Found" }, 404);
+        return json({
+          id: 4242,
+          slug: "plane-github-sync-acme",
+          name: "Plane GitHub Sync (acme)",
+          client_id: "Iv1.testclient",
+          client_secret: CLIENT_SECRET,
+          pem: TEST_PEM,
+          webhook_secret: WEBHOOK_SECRET,
+          owner: { login: "acme" },
+          html_url: "https://github.com/apps/plane-github-sync-acme",
+        });
+      }
+      if (url.pathname === "/user") {
+        return auth === "owner-token" ? json({ login: "octo-owner" }) : json({ login: "outsider" });
+      }
+      if (url.pathname === "/user/installations") {
+        const ids = world.userInstallations.get(auth);
+        if (!ids) return json({ message: "Bad credentials" }, 401);
+        return json({ installations: ids.map((id) => ({ id })) });
+      }
+      if ((m = url.pathname.match(/^\/app\/installations\/(\d+)$/))) {
+        const inst = world.installations.get(Number(m[1]));
+        if (!inst) return json({ message: "Not Found" }, 404);
+        return json({
+          id: Number(m[1]),
+          account: { login: inst.login, type: "Organization" },
+          repository_selection: inst.selection,
+          suspended_at: inst.suspended ? "2026-01-01T00:00:00Z" : null,
+        });
+      }
+      if ((m = url.pathname.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && method === "POST") {
+        if (!world.installations.has(Number(m[1]))) return json({ message: "Not Found" }, 404);
+        return json({ token: `inst-token-${m[1]}`, expires_at: new Date(Date.now() + 3600_000).toISOString() });
+      }
+      if (url.pathname === "/installation/repositories") {
+        const id = Number(auth.replace("inst-token-", ""));
+        return json({ repositories: world.repos.get(id) ?? [] });
+      }
+    }
+    return json({ message: `unexpected request ${method} ${input}` }, 599);
+  };
+}
+
+export interface Harness {
+  config: Config;
+  world: World;
+  store: Store;
+  github: GithubClient;
+  plane: PlaneClient;
+  app: ReturnType<typeof createApp>;
+  /** Performs a request against the app. `path` is relative to the base path. */
+  request: (path: string, init?: RequestInit & { cookie?: string }) => Promise<Response>;
+  /** Signs in and returns the session cookie and CSRF token. */
+  login: () => Promise<{ cookie: string; csrf: string }>;
+  post: (path: string, session: { cookie: string; csrf: string }, fields?: Record<string, string>) => Promise<Response>;
+  /** Runs the whole create-app and install flow as the organization owner. */
+  connect: (session: { cookie: string; csrf: string }) => Promise<void>;
+  signedWebhook: (event: string, delivery: string, payload: unknown, secret?: string) => Promise<Response>;
+}
+
+export function makeHarness(overrides: Record<string, string> = {}): Harness {
+  const config = makeConfig(overrides);
+  const world = makeWorld();
+  const fetchImpl = makeFetch(world);
+  const store = new Store(":memory:", config.encryptionKey);
+  const github = new GithubClient(config, fetchImpl);
+  const plane = new PlaneClient(config, fetchImpl);
+  const app = createApp({ config, store, github, plane });
+  const base = `${config.publicOrigin}${config.basePath}`;
+
+  const request: Harness["request"] = async (path, init = {}) => {
+    const headers = new Headers(init.headers);
+    if (init.cookie) headers.set("cookie", init.cookie);
+    return app.request(`${base}${path}`, { ...init, headers, redirect: "manual" });
+  };
+
+  const post: Harness["post"] = (path, session, fields = {}) =>
+    request(path, {
+      method: "POST",
+      cookie: session.cookie,
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: config.publicOrigin },
+      body: new URLSearchParams({ csrf: session.csrf, ...fields }).toString(),
+    });
+
+  const login: Harness["login"] = async () => {
+    const res = await request("/login", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: config.publicOrigin },
+      body: new URLSearchParams({ secret: SETUP_SECRET }).toString(),
+    });
+    const cookie = (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const page = await (await request("/", { cookie })).text();
+    const csrf = page.match(/name="csrf" value="([^"]+)"/)?.[1] ?? "";
+    return { cookie, csrf };
+  };
+
+  const connect: Harness["connect"] = async (session) => {
+    const start = await post("/github/app/start", session, { org: "acme" });
+    const state = (await start.text()).match(/state=([A-Za-z0-9_-]+)/)![1]!;
+    await request(`/github/app/callback?code=good-code&state=${state}`, { cookie: session.cookie });
+    const toGithub = await request("/github/install/callback?installation_id=501&setup_action=install", {
+      cookie: session.cookie,
+    });
+    const oauthState = new URL(toGithub.headers.get("location")!).searchParams.get("state")!;
+    await request(`/github/oauth/callback?code=owner-code&state=${oauthState}`, { cookie: session.cookie });
+  };
+
+  const signedWebhook: Harness["signedWebhook"] = (event, delivery, payload, secret = WEBHOOK_SECRET) => {
+    const body = JSON.stringify(payload);
+    return request("/webhooks/github", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": event,
+        "x-github-delivery": delivery,
+        "x-hub-signature-256": `sha256=${hmacSha256Hex(secret, body)}`,
+      },
+      body,
+    });
+  };
+
+  return { config, world, store, github, plane, app, request, login, post, connect, signedWebhook };
+}
+
+export const location = (res: Response): string => res.headers.get("location") ?? "";

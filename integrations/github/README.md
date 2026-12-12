@@ -1,0 +1,123 @@
+# GitHub integration for Plane Community Edition
+
+A standalone service that connects GitHub repositories to projects in a self-hosted Plane workspace. It talks to Plane
+only through Plane's public REST API, keeps its own database, and is served under the same domain as Plane at
+`/integrations/github/`.
+
+This is an independent implementation for the Community Edition. It shares no code with Plane's commercial GitHub
+integration.
+
+## Status
+
+| Stage                    | What it does                                                                                                      | State                                                                       |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| 1. Connect and configure | Create the GitHub App, install it on an organization, link repositories to Plane projects, show connection health | Built; automated tests pass; not yet run against a real GitHub organization |
+| 2. Pull request linking  | Link a PR to the work item its branch, title or body names                                                        | Not built                                                                   |
+| 3. State automation      | Move work items between states on PR events                                                                       | Not built                                                                   |
+| 4. Issue sync            | Two-way sync of issues and comments                                                                               | Not built                                                                   |
+
+The feature checkboxes on the settings page are stored now and take effect as stages 2 to 4 are built.
+
+## How it stays out of the way of upstream Plane
+
+This folder is self-contained: its own `package.json`, lockfile and `pnpm-workspace.yaml`, and it is not a member of the
+Plane monorepo workspace. Rebasing the fork onto a new Plane release cannot conflict with anything in here.
+
+Files edited outside this folder (keep this list current):
+
+| File                      | Change                                                                                                                        |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `apps/proxy/Caddyfile.ce` | Two lines routing `/integrations/github/*` to this service (`GITHUB_INTEGRATION_UPSTREAM`, default `github-integration:3100`) |
+
+## Run it locally
+
+Requires Node 22.22 or newer. There is no build step: Node runs the TypeScript directly.
+
+```bash
+cp .env.example .env
+```
+
+Fill in `.env`: generate `ENCRYPTION_KEY`, `SESSION_SECRET` and `SETUP_SECRET`, set `PLANE_WORKSPACE_SLUG`, and add
+`PLANE_API_TOKEN` (see below). Then:
+
+```bash
+pnpm install
+```
+
+```bash
+node --env-file=.env src/server.ts
+```
+
+Open `http://localhost:3100/integrations/github/` and sign in with the value of `SETUP_SECRET`.
+
+Or with Docker, next to a local Plane install:
+
+```bash
+docker compose up -d --build
+```
+
+## Setup steps a person has to do
+
+These need your own accounts, so the service does not do them for you.
+
+1. **Plane user and token.** In Plane, create a user for the integration (for example "GitHub Sync"), add it to the
+   workspace, and create a personal access token for it. Put the token in `PLANE_API_TOKEN` and restart the service.
+   A dedicated user matters later: changes the integration makes are attributed to it, which is how sync loops are
+   avoided.
+2. **Create the GitHub App.** On the settings page, enter the organization and choose "Create GitHub App". GitHub shows
+   the app's name and permissions; confirm there. You must be an owner of the organization.
+3. **Connect.** Choose "Connect GitHub". On GitHub, pick the organization and the repositories to share. On return you
+   are asked to sign in with GitHub once, so the service can confirm you really have access to that installation.
+4. **Link repositories.** Pick a Plane project for each repository.
+
+## Configuration
+
+See `.env.example` for every variable. The important ones:
+
+| Variable          | Meaning                                                                                                                                        |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUBLIC_ORIGIN`   | Where users and GitHub reach the service. The GitHub App's redirect and webhook addresses are built from it and fixed when the app is created. |
+| `BASE_PATH`       | Path prefix, default `/integrations/github`. Must match the proxy route.                                                                       |
+| `ENCRYPTION_KEY`  | Encrypts the GitHub App's private key, client secret and webhook secret in the database. Losing it means recreating the app.                   |
+| `SETUP_SECRET`    | Signs you in to the settings page.                                                                                                             |
+| `PLANE_API_TOKEN` | Token of the integration's Plane user.                                                                                                         |
+
+## How it handles the awkward cases
+
+- **Forged install redirect.** GitHub warns that the `installation_id` on the redirect can be spoofed. Nothing is stored
+  until the user signs in with GitHub and GitHub confirms that user can access that installation.
+- **Forged or replayed redirects.** Every redirect to GitHub carries a random state value that works once and expires.
+- **Webhooks.** Unsigned or wrongly signed deliveries are rejected. Each delivery id is processed once; a delivery that
+  failed can be redelivered. A webhook can never introduce an installation that did not go through the verified flow.
+- **Missed events.** GitHub does not retry failed deliveries, and a localhost address receives none. A periodic refresh
+  (default every 5 minutes, plus "Refresh now") re-reads installations, repositories and Plane projects.
+- **Outages.** If GitHub or Plane cannot be reached, the failure is recorded and no status is changed. An outage is never
+  treated as "uninstalled" or "project deleted".
+- **Change after setup.** A removed repository, a suspended or uninstalled app, and a deleted Plane project each pause
+  the affected links and show why on the settings page.
+
+GitHub webhooks are switched off automatically when `PUBLIC_ORIGIN` is a localhost address.
+
+## Tests
+
+```bash
+pnpm test
+```
+
+```bash
+pnpm typecheck
+```
+
+The tests run the real routes against in-memory stand-ins for GitHub and Plane.
+
+## Before hosting it publicly
+
+- The settings page is protected by a single shared secret. Replace or supplement it with GitHub sign-in limited to
+  organization owners before putting it on the internet.
+- Create a separate GitHub App for the hosted address; the local app's addresses point at localhost.
+- Build the proxy image from this fork so the `/integrations/github/*` route exists, and set
+  `GITHUB_INTEGRATION_UPSTREAM` to the service's internal address.
+
+## Not in scope yet
+
+GitHub Enterprise Server, GitLab, screens inside Plane's own UI, per-user GitHub account linking, commit-level linking.

@@ -1,0 +1,255 @@
+/**
+ * Copyright (c) 2023-present Plane Software, Inc. and contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * See the LICENSE file for details.
+ */
+
+// Pagination is sequential by nature: each page is requested after the previous one.
+/* oxlint-disable no-await-in-loop */
+
+import { createSign } from "node:crypto";
+
+import { publicUrl, type Config } from "./config.ts";
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export class GithubError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GithubError";
+    this.status = status;
+  }
+}
+
+export interface ManifestConversion {
+  appId: number;
+  slug: string;
+  name: string;
+  clientId: string;
+  clientSecret: string;
+  pem: string;
+  webhookSecret: string;
+  ownerLogin: string;
+  htmlUrl: string;
+}
+
+export interface GithubInstallation {
+  id: number;
+  accountLogin: string;
+  accountType: string;
+  repositorySelection: string;
+  suspended: boolean;
+}
+
+export interface GithubRepo {
+  repoId: number;
+  fullName: string;
+  private: boolean;
+}
+
+/**
+ * The manifest GitHub turns into an app. Permissions are the minimum for pull
+ * request linking; issue sync asks for more only when it is switched on.
+ */
+export function buildManifest(config: Config, org: string): Record<string, unknown> {
+  const manifest: Record<string, unknown> = {
+    name: `Plane GitHub Sync (${org})`.slice(0, 34),
+    url: publicUrl(config, "/"),
+    description: "Links pull requests and issues to work items in a self-hosted Plane instance.",
+    redirect_url: publicUrl(config, "/github/app/callback"),
+    callback_urls: [publicUrl(config, "/github/oauth/callback")],
+    setup_url: publicUrl(config, "/github/install/callback"),
+    setup_on_update: true,
+    public: false,
+    default_permissions: { metadata: "read", pull_requests: "read" },
+  };
+  // GitHub rejects a manifest whose webhook address is not reachable from the
+  // internet (localhost), even an inactive one. Without webhooks the app is
+  // created with no hook at all and the periodic refresh keeps it in step.
+  if (config.webhooksEnabled) {
+    manifest.hook_attributes = { url: publicUrl(config, "/webhooks/github"), active: true };
+    manifest.default_events = ["pull_request"];
+  }
+  return manifest;
+}
+
+const b64url = (input: string | Buffer): string => Buffer.from(input).toString("base64url");
+
+/** Short-lived JWT that authenticates as the app itself. */
+export function createAppJwt(appId: number, pem: string, now: Date): string {
+  const iat = Math.floor(now.getTime() / 1000) - 60;
+  const head = b64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const body = b64url(JSON.stringify({ iat, exp: iat + 600, iss: String(appId) }));
+  const signature = createSign("RSA-SHA256").update(`${head}.${body}`).sign(pem);
+  return `${head}.${body}.${b64url(signature)}`;
+}
+
+interface CachedToken {
+  token: string;
+  expiresAt: number;
+}
+
+export class GithubClient {
+  private readonly config: Config;
+  private readonly fetchImpl: FetchLike;
+  private readonly now: () => Date;
+  private readonly tokens = new Map<number, CachedToken>();
+
+  constructor(config: Config, fetchImpl: FetchLike = fetch, now: () => Date = () => new Date()) {
+    this.config = config;
+    this.fetchImpl = fetchImpl;
+    this.now = now;
+  }
+
+  private async api<T>(path: string, auth: string | null, init: RequestInit = {}): Promise<T> {
+    const response = await this.fetchImpl(`${this.config.githubApiUrl}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "plane-github-integration",
+        ...(auth ? { Authorization: `Bearer ${auth}` } : {}),
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) {
+      // GitHub error bodies can echo request details; keep only the status and message.
+      let message = response.statusText;
+      try {
+        const body = (await response.json()) as { message?: string };
+        if (body.message) message = body.message;
+      } catch {
+        // not JSON
+      }
+      throw new GithubError(
+        response.status,
+        `GitHub ${init.method ?? "GET"} ${path} failed: ${response.status} ${message}`
+      );
+    }
+    return (await response.json()) as T;
+  }
+
+  /** Step 3 of the manifest flow: trade the temporary code for the app's credentials. */
+  async convertManifest(code: string): Promise<ManifestConversion> {
+    const r = await this.api<Record<string, any>>(`/app-manifests/${encodeURIComponent(code)}/conversions`, null, {
+      method: "POST",
+    });
+    return {
+      appId: Number(r.id),
+      slug: String(r.slug),
+      name: String(r.name),
+      clientId: String(r.client_id),
+      clientSecret: String(r.client_secret),
+      pem: String(r.pem),
+      webhookSecret: String(r.webhook_secret ?? ""),
+      ownerLogin: String(r.owner?.login ?? ""),
+      htmlUrl: String(r.html_url ?? ""),
+    };
+  }
+
+  installUrl(slug: string, state: string): string {
+    return `${this.config.githubWebUrl}/apps/${encodeURIComponent(slug)}/installations/new?state=${encodeURIComponent(state)}`;
+  }
+
+  authorizeUrl(clientId: string, state: string): string {
+    const q = new URLSearchParams({
+      client_id: clientId,
+      state,
+      redirect_uri: publicUrl(this.config, "/github/oauth/callback"),
+    });
+    return `${this.config.githubWebUrl}/login/oauth/authorize?${q.toString()}`;
+  }
+
+  manifestPostUrl(org: string, state: string): string {
+    return `${this.config.githubWebUrl}/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${encodeURIComponent(state)}`;
+  }
+
+  /** Exchanges an OAuth code for a user access token (kept in memory only). */
+  async exchangeOAuthCode(clientId: string, clientSecret: string, code: string): Promise<string> {
+    const response = await this.fetchImpl(`${this.config.githubWebUrl}/login/oauth/access_token`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "plane-github-integration",
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        client_secret: clientSecret,
+        code,
+        redirect_uri: publicUrl(this.config, "/github/oauth/callback"),
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body = (await response.json().catch(() => ({}))) as { access_token?: string; error?: string };
+    if (!response.ok || !body.access_token) {
+      throw new GithubError(response.status, `GitHub sign-in failed: ${body.error ?? response.status}`);
+    }
+    return body.access_token;
+  }
+
+  async getUserLogin(userToken: string): Promise<string> {
+    const r = await this.api<{ login: string }>("/user", userToken);
+    return r.login;
+  }
+
+  /**
+   * Whether the signed-in GitHub user can access the given installation.
+   * GitHub warns that the installation_id on the setup redirect can be forged,
+   * so an installation is only stored after this check passes.
+   */
+  async userCanAccessInstallation(userToken: string, installationId: number): Promise<boolean> {
+    for (let page = 1; page <= 20; page++) {
+      const r = await this.api<{ installations: Array<{ id: number }> }>(
+        `/user/installations?per_page=100&page=${page}`,
+        userToken
+      );
+      if (r.installations.some((i) => i.id === installationId)) return true;
+      if (r.installations.length < 100) return false;
+    }
+    return false;
+  }
+
+  async getInstallation(appId: number, pem: string, installationId: number): Promise<GithubInstallation> {
+    const r = await this.api<Record<string, any>>(
+      `/app/installations/${installationId}`,
+      createAppJwt(appId, pem, this.now())
+    );
+    return {
+      id: Number(r.id),
+      accountLogin: String(r.account?.login ?? ""),
+      accountType: String(r.account?.type ?? ""),
+      repositorySelection: String(r.repository_selection ?? ""),
+      suspended: Boolean(r.suspended_at),
+    };
+  }
+
+  private async installationToken(appId: number, pem: string, installationId: number): Promise<string> {
+    const cached = this.tokens.get(installationId);
+    if (cached && cached.expiresAt - 60_000 > this.now().getTime()) return cached.token;
+    const r = await this.api<{ token: string; expires_at: string }>(
+      `/app/installations/${installationId}/access_tokens`,
+      createAppJwt(appId, pem, this.now()),
+      { method: "POST" }
+    );
+    this.tokens.set(installationId, { token: r.token, expiresAt: Date.parse(r.expires_at) });
+    return r.token;
+  }
+
+  async listInstallationRepos(appId: number, pem: string, installationId: number): Promise<GithubRepo[]> {
+    const token = await this.installationToken(appId, pem, installationId);
+    const repos: GithubRepo[] = [];
+    for (let page = 1; page <= 50; page++) {
+      const r = await this.api<{ repositories: Array<{ id: number; full_name: string; private: boolean }> }>(
+        `/installation/repositories?per_page=100&page=${page}`,
+        token
+      );
+      for (const repo of r.repositories) {
+        repos.push({ repoId: repo.id, fullName: repo.full_name, private: repo.private });
+      }
+      if (r.repositories.length < 100) break;
+    }
+    return repos;
+  }
+}

@@ -1,0 +1,514 @@
+/**
+ * Copyright (c) 2023-present Plane Software, Inc. and contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * See the LICENSE file for details.
+ */
+
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { decrypt, encrypt } from "./crypto.ts";
+
+// The integration keeps its state in its own SQLite file. It never reads or
+// writes Plane's database: Plane's migrations own that schema.
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS github_app (
+  id            INTEGER PRIMARY KEY CHECK (id = 1),
+  app_id        INTEGER NOT NULL,
+  slug          TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  client_id     TEXT NOT NULL,
+  owner_login   TEXT NOT NULL,
+  html_url      TEXT NOT NULL,
+  secrets_enc   TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS installations (
+  installation_id      INTEGER PRIMARY KEY,
+  account_login        TEXT NOT NULL,
+  account_type         TEXT NOT NULL,
+  repository_selection TEXT NOT NULL,
+  status               TEXT NOT NULL,
+  verified_by_login    TEXT NOT NULL,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS repositories (
+  repo_id         INTEGER PRIMARY KEY,
+  installation_id INTEGER NOT NULL,
+  full_name       TEXT NOT NULL,
+  private         INTEGER NOT NULL,
+  status          TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mappings (
+  id                       INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo_id                  INTEGER NOT NULL UNIQUE,
+  plane_project_id         TEXT NOT NULL,
+  plane_project_name       TEXT NOT NULL,
+  plane_project_identifier TEXT NOT NULL,
+  pr_linking               INTEGER NOT NULL,
+  state_automation         INTEGER NOT NULL,
+  issue_sync               INTEGER NOT NULL,
+  status                   TEXT NOT NULL,
+  created_at               TEXT NOT NULL,
+  updated_at               TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS oauth_states (
+  state      TEXT PRIMARY KEY,
+  purpose    TEXT NOT NULL,
+  data       TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS webhook_events (
+  delivery_id TEXT PRIMARY KEY,
+  source      TEXT NOT NULL,
+  event       TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  outcome     TEXT NOT NULL,
+  received_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS failures (
+  id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  at      TEXT NOT NULL,
+  source  TEXT NOT NULL,
+  summary TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`;
+
+export type InstallationStatus = "active" | "suspended" | "removed";
+export type RepoStatus = "granted" | "revoked";
+export type MappingStatus = "active" | "installation_inactive" | "repo_revoked" | "project_missing";
+
+export interface GithubAppRecord {
+  appId: number;
+  slug: string;
+  name: string;
+  clientId: string;
+  ownerLogin: string;
+  htmlUrl: string;
+  createdAt: string;
+}
+
+export interface GithubAppSecrets {
+  pem: string;
+  clientSecret: string;
+  webhookSecret: string;
+}
+
+export interface Installation {
+  installationId: number;
+  accountLogin: string;
+  accountType: string;
+  repositorySelection: string;
+  status: InstallationStatus;
+  verifiedByLogin: string;
+  updatedAt: string;
+}
+
+export interface Repository {
+  repoId: number;
+  installationId: number;
+  fullName: string;
+  private: boolean;
+  status: RepoStatus;
+}
+
+export interface Mapping {
+  id: number;
+  repoId: number;
+  repoFullName: string;
+  planeProjectId: string;
+  planeProjectName: string;
+  planeProjectIdentifier: string;
+  prLinking: boolean;
+  stateAutomation: boolean;
+  issueSync: boolean;
+  status: MappingStatus;
+}
+
+export interface WebhookEventRow {
+  deliveryId: string;
+  source: string;
+  event: string;
+  action: string;
+  outcome: string;
+  receivedAt: string;
+}
+
+export interface FailureRow {
+  at: string;
+  source: string;
+  summary: string;
+}
+
+type Row = Record<string, unknown>;
+
+export class Store {
+  private readonly db: DatabaseSync;
+  private readonly key: Buffer;
+  private readonly now: () => Date;
+
+  constructor(path: string, key: Buffer, now: () => Date = () => new Date()) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    this.db.exec(SCHEMA);
+    this.key = key;
+    this.now = now;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private ts(): string {
+    return this.now().toISOString();
+  }
+
+  // ---- GitHub App -------------------------------------------------------
+
+  getApp(): GithubAppRecord | null {
+    const r = this.db.prepare("SELECT * FROM github_app WHERE id = 1").get() as Row | undefined;
+    if (!r) return null;
+    return {
+      appId: Number(r.app_id),
+      slug: String(r.slug),
+      name: String(r.name),
+      clientId: String(r.client_id),
+      ownerLogin: String(r.owner_login),
+      htmlUrl: String(r.html_url),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  /** Secrets are decrypted only at the point of use and are never rendered. */
+  getAppSecrets(): GithubAppSecrets | null {
+    const r = this.db.prepare("SELECT secrets_enc FROM github_app WHERE id = 1").get() as Row | undefined;
+    if (!r) return null;
+    return JSON.parse(decrypt(this.key, String(r.secrets_enc))) as GithubAppSecrets;
+  }
+
+  saveApp(app: Omit<GithubAppRecord, "createdAt">, secrets: GithubAppSecrets): void {
+    this.db
+      .prepare(
+        `INSERT INTO github_app (id, app_id, slug, name, client_id, owner_login, html_url, secrets_enc, created_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        app.appId,
+        app.slug,
+        app.name,
+        app.clientId,
+        app.ownerLogin,
+        app.htmlUrl,
+        encrypt(this.key, JSON.stringify(secrets)),
+        this.ts()
+      );
+  }
+
+  // ---- One-time state values for redirects -------------------------------
+
+  createState(state: string, purpose: string, data: Record<string, unknown>, ttlSeconds: number): void {
+    this.db.prepare("DELETE FROM oauth_states WHERE expires_at < ?").run(this.now().getTime());
+    this.db
+      .prepare("INSERT INTO oauth_states (state, purpose, data, expires_at) VALUES (?, ?, ?, ?)")
+      .run(state, purpose, JSON.stringify(data), this.now().getTime() + ttlSeconds * 1000);
+  }
+
+  /** Returns the stored data and deletes the state, so each value works once. */
+  consumeState(state: string, purpose: string): Record<string, unknown> | null {
+    const r = this.db
+      .prepare("DELETE FROM oauth_states WHERE state = ? AND purpose = ? AND expires_at >= ? RETURNING data")
+      .get(state, purpose, this.now().getTime()) as Row | undefined;
+    return r ? (JSON.parse(String(r.data)) as Record<string, unknown>) : null;
+  }
+
+  // ---- Installations -----------------------------------------------------
+
+  private toInstallation(r: Row): Installation {
+    return {
+      installationId: Number(r.installation_id),
+      accountLogin: String(r.account_login),
+      accountType: String(r.account_type),
+      repositorySelection: String(r.repository_selection),
+      status: String(r.status) as InstallationStatus,
+      verifiedByLogin: String(r.verified_by_login),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listInstallations(): Installation[] {
+    const rows = this.db.prepare("SELECT * FROM installations ORDER BY account_login").all() as Row[];
+    return rows.map((r) => this.toInstallation(r));
+  }
+
+  getInstallation(id: number): Installation | null {
+    const r = this.db.prepare("SELECT * FROM installations WHERE installation_id = ?").get(id) as Row | undefined;
+    return r ? this.toInstallation(r) : null;
+  }
+
+  upsertInstallation(i: Omit<Installation, "updatedAt">): void {
+    const ts = this.ts();
+    this.db
+      .prepare(
+        `INSERT INTO installations
+           (installation_id, account_login, account_type, repository_selection, status, verified_by_login, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (installation_id) DO UPDATE SET
+           account_login = excluded.account_login,
+           account_type = excluded.account_type,
+           repository_selection = excluded.repository_selection,
+           status = excluded.status,
+           verified_by_login = excluded.verified_by_login,
+           updated_at = excluded.updated_at`
+      )
+      .run(i.installationId, i.accountLogin, i.accountType, i.repositorySelection, i.status, i.verifiedByLogin, ts, ts);
+  }
+
+  /** Updates fields GitHub reports about an installation we already trust. Returns false if unknown. */
+  updateInstallationState(id: number, status: InstallationStatus, repositorySelection?: string): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE installations SET status = ?, repository_selection = COALESCE(?, repository_selection), updated_at = ?
+         WHERE installation_id = ?`
+      )
+      .run(status, repositorySelection ?? null, this.ts(), id);
+    return Number(result.changes) > 0;
+  }
+
+  // ---- Repositories ------------------------------------------------------
+
+  private toRepository(r: Row): Repository {
+    return {
+      repoId: Number(r.repo_id),
+      installationId: Number(r.installation_id),
+      fullName: String(r.full_name),
+      private: Number(r.private) === 1,
+      status: String(r.status) as RepoStatus,
+    };
+  }
+
+  listRepositories(status?: RepoStatus): Repository[] {
+    const rows = (
+      status
+        ? this.db.prepare("SELECT * FROM repositories WHERE status = ? ORDER BY full_name").all(status)
+        : this.db.prepare("SELECT * FROM repositories ORDER BY full_name").all()
+    ) as Row[];
+    return rows.map((r) => this.toRepository(r));
+  }
+
+  getRepository(repoId: number): Repository | null {
+    const r = this.db.prepare("SELECT * FROM repositories WHERE repo_id = ?").get(repoId) as Row | undefined;
+    return r ? this.toRepository(r) : null;
+  }
+
+  grantRepository(repo: { repoId: number; installationId: number; fullName: string; private: boolean }): void {
+    this.db
+      .prepare(
+        `INSERT INTO repositories (repo_id, installation_id, full_name, private, status, updated_at)
+         VALUES (?, ?, ?, ?, 'granted', ?)
+         ON CONFLICT (repo_id) DO UPDATE SET
+           installation_id = excluded.installation_id,
+           full_name = excluded.full_name,
+           private = excluded.private,
+           status = 'granted',
+           updated_at = excluded.updated_at`
+      )
+      .run(repo.repoId, repo.installationId, repo.fullName, repo.private ? 1 : 0, this.ts());
+  }
+
+  revokeRepository(repoId: number): void {
+    this.db
+      .prepare("UPDATE repositories SET status = 'revoked', updated_at = ? WHERE repo_id = ?")
+      .run(this.ts(), repoId);
+  }
+
+  /** Replaces the granted set for one installation with exactly the given repositories. */
+  replaceInstallationRepositories(
+    installationId: number,
+    repos: Array<{ repoId: number; fullName: string; private: boolean }>
+  ): void {
+    const keep = new Set(repos.map((r) => r.repoId));
+    for (const repo of repos) this.grantRepository({ ...repo, installationId });
+    const existing = this.db
+      .prepare("SELECT repo_id FROM repositories WHERE installation_id = ? AND status = 'granted'")
+      .all(installationId) as Row[];
+    for (const row of existing) {
+      if (!keep.has(Number(row.repo_id))) this.revokeRepository(Number(row.repo_id));
+    }
+  }
+
+  // ---- Mappings ----------------------------------------------------------
+
+  private toMapping(r: Row): Mapping {
+    return {
+      id: Number(r.id),
+      repoId: Number(r.repo_id),
+      repoFullName: String(r.full_name ?? ""),
+      planeProjectId: String(r.plane_project_id),
+      planeProjectName: String(r.plane_project_name),
+      planeProjectIdentifier: String(r.plane_project_identifier),
+      prLinking: Number(r.pr_linking) === 1,
+      stateAutomation: Number(r.state_automation) === 1,
+      issueSync: Number(r.issue_sync) === 1,
+      status: String(r.status) as MappingStatus,
+    };
+  }
+
+  listMappings(): Mapping[] {
+    const rows = this.db
+      .prepare(
+        `SELECT m.*, r.full_name FROM mappings m LEFT JOIN repositories r ON r.repo_id = m.repo_id ORDER BY r.full_name`
+      )
+      .all() as Row[];
+    return rows.map((r) => this.toMapping(r));
+  }
+
+  saveMapping(m: {
+    repoId: number;
+    planeProjectId: string;
+    planeProjectName: string;
+    planeProjectIdentifier: string;
+    prLinking: boolean;
+    stateAutomation: boolean;
+    issueSync: boolean;
+  }): void {
+    const ts = this.ts();
+    this.db
+      .prepare(
+        `INSERT INTO mappings
+           (repo_id, plane_project_id, plane_project_name, plane_project_identifier,
+            pr_linking, state_automation, issue_sync, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+         ON CONFLICT (repo_id) DO UPDATE SET
+           plane_project_id = excluded.plane_project_id,
+           plane_project_name = excluded.plane_project_name,
+           plane_project_identifier = excluded.plane_project_identifier,
+           pr_linking = excluded.pr_linking,
+           state_automation = excluded.state_automation,
+           issue_sync = excluded.issue_sync,
+           status = 'active',
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        m.repoId,
+        m.planeProjectId,
+        m.planeProjectName,
+        m.planeProjectIdentifier,
+        m.prLinking ? 1 : 0,
+        m.stateAutomation ? 1 : 0,
+        m.issueSync ? 1 : 0,
+        ts,
+        ts
+      );
+  }
+
+  deleteMapping(id: number): void {
+    this.db.prepare("DELETE FROM mappings WHERE id = ?").run(id);
+  }
+
+  /**
+   * Recomputes every mapping's status from the current installations and
+   * repositories, and from the set of Plane project ids that still exist.
+   * Pass null when Plane could not be reached, so that an outage is never
+   * mistaken for "every project was deleted".
+   */
+  recomputeMappingStatuses(existingPlaneProjectIds: Set<string> | null): void {
+    const rows = this.db
+      .prepare(
+        `SELECT m.id, m.plane_project_id, m.status, r.status AS repo_status, i.status AS inst_status
+         FROM mappings m
+         LEFT JOIN repositories r ON r.repo_id = m.repo_id
+         LEFT JOIN installations i ON i.installation_id = r.installation_id`
+      )
+      .all() as Row[];
+    const update = this.db.prepare("UPDATE mappings SET status = ?, updated_at = ? WHERE id = ?");
+    for (const r of rows) {
+      let status: MappingStatus;
+      if (r.inst_status !== "active") status = "installation_inactive";
+      else if (r.repo_status !== "granted") status = "repo_revoked";
+      else if (existingPlaneProjectIds === null) status = r.status === "project_missing" ? "project_missing" : "active";
+      else if (!existingPlaneProjectIds.has(String(r.plane_project_id))) status = "project_missing";
+      else status = "active";
+      if (status !== r.status) update.run(status, this.ts(), Number(r.id));
+    }
+  }
+
+  // ---- Webhook deliveries, failures, meta --------------------------------
+
+  /**
+   * Records a delivery. Returns false when this delivery id was already
+   * handled. A delivery that previously ended in "error" may be processed
+   * again, so that redelivering it from GitHub can repair the failure.
+   */
+  recordDelivery(deliveryId: string, source: string, event: string, action: string): boolean {
+    const retried = this.db
+      .prepare(
+        "UPDATE webhook_events SET outcome = 'received', received_at = ? WHERE delivery_id = ? AND outcome = 'error'"
+      )
+      .run(this.ts(), deliveryId);
+    if (Number(retried.changes) > 0) return true;
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO webhook_events (delivery_id, source, event, action, outcome, received_at)
+         VALUES (?, ?, ?, ?, 'received', ?)`
+      )
+      .run(deliveryId, source, event, action, this.ts());
+    return Number(result.changes) > 0;
+  }
+
+  setDeliveryOutcome(deliveryId: string, outcome: string): void {
+    this.db.prepare("UPDATE webhook_events SET outcome = ? WHERE delivery_id = ?").run(outcome, deliveryId);
+  }
+
+  recentDeliveries(limit = 10): WebhookEventRow[] {
+    const rows = this.db.prepare("SELECT * FROM webhook_events ORDER BY received_at DESC LIMIT ?").all(limit) as Row[];
+    return rows.map((r) => ({
+      deliveryId: String(r.delivery_id),
+      source: String(r.source),
+      event: String(r.event),
+      action: String(r.action),
+      outcome: String(r.outcome),
+      receivedAt: String(r.received_at),
+    }));
+  }
+
+  lastDeliveryAt(source: string): string | null {
+    const r = this.db.prepare("SELECT MAX(received_at) AS at FROM webhook_events WHERE source = ?").get(source) as
+      | Row
+      | undefined;
+    return r?.at ? String(r.at) : null;
+  }
+
+  recordFailure(source: string, summary: string): void {
+    this.db
+      .prepare("INSERT INTO failures (at, source, summary) VALUES (?, ?, ?)")
+      .run(this.ts(), source, summary.slice(0, 500));
+    this.db.prepare("DELETE FROM failures WHERE id NOT IN (SELECT id FROM failures ORDER BY id DESC LIMIT 200)").run();
+  }
+
+  recentFailures(limit = 10): FailureRow[] {
+    const rows = this.db
+      .prepare("SELECT at, source, summary FROM failures ORDER BY id DESC LIMIT ?")
+      .all(limit) as Row[];
+    return rows.map((r) => ({ at: String(r.at), source: String(r.source), summary: String(r.summary) }));
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+      .run(key, value);
+  }
+
+  getMeta(key: string): string | null {
+    const r = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as Row | undefined;
+    return r ? String(r.value) : null;
+  }
+}
