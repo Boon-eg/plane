@@ -7,7 +7,7 @@
 import { serve } from "@hono/node-server";
 
 import { createApp } from "./app.ts";
-import { loadConfig } from "./config.ts";
+import { loadConfig, webhookUrl } from "./config.ts";
 import { Store } from "./db.ts";
 import { GithubClient } from "./github.ts";
 import { PlaneClient } from "./plane.ts";
@@ -40,7 +40,9 @@ async function runReconcile(): Promise<void> {
 
 const server = serve({ fetch: app.fetch, port: config.port, hostname }, (info) => {
   console.log(`[server] listening on ${info.address}:${info.port}, serving ${config.publicOrigin}${config.basePath}/`);
-  console.log(`[server] GitHub webhooks ${config.webhooksEnabled ? "enabled" : "off (address is not public)"}`);
+  console.log(
+    `[server] GitHub webhooks ${config.webhooksEnabled ? `enabled at ${webhookUrl(config)}` : "off (address is not public)"}`
+  );
   if (!plane.configured)
     console.log("[server] PLANE_API_TOKEN is not set; the Plane connection will show as not configured");
 });

@@ -374,3 +374,25 @@ test("refresh: an outage on either side records a failure and changes no status"
   const res = await h.post("/refresh", session);
   assert.match(location(res), /msg=refresh_failed/);
 });
+
+test("forgetting the app keeps repository links and pauses them until reconnected", async () => {
+  const h = makeHarness();
+  const session = await h.login();
+  await h.connect(session);
+  const repo = h.store.listRepositories()[0]!;
+  const project = h.world.projects[0]!;
+  await h.post("/mappings", session, { repo_id: String(repo.repoId), project_id: project.id, pr_linking: "on" });
+  assert.equal(h.store.listMappings()[0]!.status, "active");
+
+  const res = await h.post("/github/app/forget", session, {});
+  assert.match(res.headers.get("location") ?? "", /msg=app_forgotten/);
+  assert.equal(h.store.getApp(), null);
+  assert.equal(h.store.listInstallations().length, 0);
+  assert.equal(h.store.listMappings().length, 1);
+  assert.equal(h.store.listMappings()[0]!.status, "installation_inactive");
+
+  h.world.manifestCodes.add("good-code"); // GitHub issues a new single-use code for the new app
+  await h.connect(session);
+  await h.post("/refresh", session, {});
+  assert.equal(h.store.listMappings()[0]!.status, "active");
+});

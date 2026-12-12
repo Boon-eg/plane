@@ -79,6 +79,12 @@ test("manifest: read-only permissions, URLs under the base path, no webhook on l
   assert.equal(hosted.hook_attributes.active, true);
   assert.equal(hosted.hook_attributes.url, "https://plane.example.com/integrations/github/webhooks/github");
   assert.deepEqual(hosted.default_events, ["pull_request"]);
+
+  // Local settings page, webhook path exposed through a tunnel.
+  const tunnelled = buildManifest(makeConfig({ WEBHOOK_PUBLIC_ORIGIN: "https://hooks.example.com" }), "acme") as any;
+  assert.equal(tunnelled.hook_attributes.url, "https://hooks.example.com/integrations/github/webhooks/github");
+  assert.equal(tunnelled.redirect_url, "http://localhost:3100/integrations/github/github/app/callback");
+  assert.throws(() => makeConfig({ WEBHOOK_PUBLIC_ORIGIN: "http://localhost:9999" }), /WEBHOOK_PUBLIC_ORIGIN/);
 });
 
 test("store: app secrets are encrypted on disk", () => {

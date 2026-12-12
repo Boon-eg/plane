@@ -9,7 +9,7 @@
 
 import { createSign } from "node:crypto";
 
-import { publicUrl, type Config } from "./config.ts";
+import { publicUrl, webhookUrl, type Config } from "./config.ts";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -68,7 +68,7 @@ export function buildManifest(config: Config, org: string): Record<string, unkno
   // internet (localhost), even an inactive one. Without webhooks the app is
   // created with no hook at all and the periodic refresh keeps it in step.
   if (config.webhooksEnabled) {
-    manifest.hook_attributes = { url: publicUrl(config, "/webhooks/github"), active: true };
+    manifest.hook_attributes = { url: webhookUrl(config), active: true };
     manifest.default_events = ["pull_request"];
   }
   return manifest;

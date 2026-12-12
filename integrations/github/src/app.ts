@@ -229,6 +229,13 @@ export function createApp(deps: Deps): Hono<Env> {
   });
 
   // Stage 1b: install the app on an organization and chosen repositories.
+  // Forgets the app locally. It does not delete the app on GitHub; only an
+  // organization owner can do that, in GitHub's own settings.
+  app.post("/github/app/forget", sameOrigin, requireSession, requireCsrf, (c) => {
+    store.forgetApp();
+    return redirectTo(c, "/", "app_forgotten");
+  });
+
   app.get("/github/install/start", requireSession, (c) => {
     const ghApp = store.getApp();
     if (!ghApp) return redirectTo(c, "/", "no_app");

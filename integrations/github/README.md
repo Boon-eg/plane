@@ -98,6 +98,18 @@ See `.env.example` for every variable. The important ones:
 
 GitHub webhooks are switched off automatically when `PUBLIC_ORIGIN` is a localhost address.
 
+## Webhooks during local development
+
+GitHub only delivers webhooks to a public https address, and refuses to create an app whose webhook address is on
+localhost. To receive them locally, put a tunnel in front of the webhook path only and set `WEBHOOK_PUBLIC_ORIGIN` to
+the tunnel's origin. The settings page and the sign-in redirects stay on `PUBLIC_ORIGIN`.
+
+- Forward exactly `/integrations/github/webhooks/github` and answer 404 for everything else. That endpoint rejects any
+  request not signed by GitHub.
+- Set `WEBHOOK_PUBLIC_ORIGIN` before creating the GitHub App: the webhook address is fixed when the app is created.
+- If an app already exists, use "Replace this app" on the settings page, delete the old app on GitHub, then create a
+  new one. Repository links are kept.
+
 ## Tests
 
 ```bash

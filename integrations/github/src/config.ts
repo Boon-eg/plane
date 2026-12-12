@@ -21,7 +21,13 @@ export interface Config {
   githubApiUrl: string;
   githubWebUrl: string;
   defaultGithubOrg: string;
-  /** Whether GitHub can deliver webhooks to publicOrigin. Off for localhost. */
+  /**
+   * Origin GitHub delivers webhooks to. Same as publicOrigin unless
+   * WEBHOOK_PUBLIC_ORIGIN is set, which lets a local setup expose only the
+   * webhook path through a tunnel while the settings page stays on localhost.
+   */
+  webhookOrigin: string;
+  /** Whether GitHub can deliver webhooks to webhookOrigin. Off for localhost. */
   webhooksEnabled: boolean;
   reconcileIntervalSeconds: number;
 }
@@ -58,13 +64,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (sessionSecret.length < 32) throw new Error("SESSION_SECRET must be at least 32 characters");
   if (setupSecret.length < 16) throw new Error("SETUP_SECRET must be at least 16 characters");
 
+  const webhookOriginRaw = env.WEBHOOK_PUBLIC_ORIGIN?.trim();
+  const webhookOrigin = webhookOriginRaw ? new URL(webhookOriginRaw).origin : publicOrigin;
+  if (webhookOriginRaw && (isLocalOrigin(webhookOrigin) || !webhookOrigin.startsWith("https://"))) {
+    throw new Error("WEBHOOK_PUBLIC_ORIGIN must be a public https address; leave it unset otherwise");
+  }
+
   const webhooksRaw = env.WEBHOOKS_ENABLED?.trim().toLowerCase();
   const webhooksEnabled =
     webhooksRaw === "true" || webhooksRaw === "1"
       ? true
       : webhooksRaw === "false" || webhooksRaw === "0"
         ? false
-        : !isLocalOrigin(publicOrigin);
+        : !isLocalOrigin(webhookOrigin);
 
   return {
     port: Number(env.PORT ?? 3100),
@@ -80,6 +92,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     githubApiUrl: (env.GITHUB_API_URL?.trim() || "https://api.github.com").replace(/\/+$/, ""),
     githubWebUrl: (env.GITHUB_WEB_URL?.trim() || "https://github.com").replace(/\/+$/, ""),
     defaultGithubOrg: env.GITHUB_ORG?.trim() ?? "",
+    webhookOrigin,
     webhooksEnabled,
     reconcileIntervalSeconds: Math.max(30, Number(env.RECONCILE_INTERVAL_SECONDS ?? 300)),
   };
@@ -88,4 +101,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 /** Absolute public URL for a path inside the service. */
 export function publicUrl(config: Config, path: string): string {
   return `${config.publicOrigin}${config.basePath}${path}`;
+}
+
+/** Address GitHub delivers webhooks to. */
+export function webhookUrl(config: Config): string {
+  return `${config.webhookOrigin}${config.basePath}/webhooks/github`;
 }

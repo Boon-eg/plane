@@ -195,6 +195,23 @@ export class Store {
     return JSON.parse(decrypt(this.key, String(r.secrets_enc))) as GithubAppSecrets;
   }
 
+  /**
+   * Forgets the GitHub App and everything learned through it, so a new app can
+   * be created. Mappings are kept: they refer to GitHub's own repository ids,
+   * which are the same under a new app, so they resume once it is connected.
+   */
+  forgetApp(): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DELETE FROM repositories; DELETE FROM installations; DELETE FROM github_app;");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.recomputeMappingStatuses(null);
+  }
+
   saveApp(app: Omit<GithubAppRecord, "createdAt">, secrets: GithubAppSecrets): void {
     this.db
       .prepare(

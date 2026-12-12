@@ -63,6 +63,9 @@ const FLASH: Record<string, { text: string; bad?: boolean }> = {
   refreshed: { text: "Refreshed from GitHub and Plane." },
   refresh_failed: { text: "Refresh finished with errors. See recent failures below.", bad: true },
   mapping_saved: { text: "Mapping saved." },
+  app_forgotten: {
+    text: "The GitHub App was forgotten here. Delete it on GitHub too, then create a new one. Repository links are kept and resume once the new app is connected.",
+  },
   mapping_removed: { text: "Mapping removed." },
   install_requested: {
     text: "Installation requested. An organization owner has to approve it on GitHub before it appears here.",
@@ -178,8 +181,21 @@ export function dashboardPage(d: DashboardData): Markup {
       d.app
         ? html`<p>
           <span class="tag ok">created</span>
-          <a href="${d.app.htmlUrl}" rel="noreferrer">${d.app.name}</a>, owned by <strong>${d.app.ownerLogin}</strong>.
-        </p>`
+            <a href="${d.app.htmlUrl}" rel="noreferrer">${d.app.name}</a>, owned by
+            <strong>${d.app.ownerLogin}</strong>.
+          </p>
+          <details>
+            <summary>Replace this app</summary>
+            <p class="muted">
+              Use this when the app's addresses must change, for example after setting a public webhook address. It
+              forgets the app and its connection here; repository links are kept. Delete the old app on GitHub yourself,
+              under the organization's Developer settings, before creating a new one with the same name.
+            </p>
+            <form method="post" action="${d.base}/github/app/forget">
+              ${csrfField}
+              <button type="submit">Forget this app</button>
+            </form>
+          </details>`
         : html`<p>The integration needs its own GitHub App. This creates one in your organization with read-only access
             to pull requests; you confirm it on GitHub.</p>
           <form method="post" action="${d.base}/github/app/start" class="row">
