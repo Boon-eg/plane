@@ -129,6 +129,7 @@ CREATE TABLE IF NOT EXISTS pr_links (
   plane_link_id    TEXT NOT NULL,
   link_title       TEXT NOT NULL,
   dismissed        INTEGER NOT NULL DEFAULT 0,
+  named            INTEGER NOT NULL DEFAULT 0,
   created_at       TEXT NOT NULL,
   UNIQUE (repo_id, number, sequence_id)
 );
@@ -233,6 +234,11 @@ export interface PrLink {
   linkTitle: string;
   /** The link was deleted in Plane by a person; it is not created again. */
   dismissed: boolean;
+  /**
+   * The pull request names the work item in its branch or title, not only in
+   * its description. Only such work items are moved by state rules.
+   */
+  named: boolean;
 }
 
 export interface LinkedPullRequestRow extends StoredPullRequest {
@@ -267,12 +273,37 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
+    this.migrate();
     this.key = key;
     this.now = now;
   }
 
   close(): void {
     this.db.close();
+  }
+
+  /** Brings a database created by an earlier version up to the current schema. */
+  private migrate(): void {
+    const columns = this.db.prepare("PRAGMA table_info(pr_links)").all() as Row[];
+    if (!columns.some((c) => c.name === "named")) {
+      this.db.exec("ALTER TABLE pr_links ADD COLUMN named INTEGER NOT NULL DEFAULT 0");
+      // Links made before the column existed: the branch name was not stored,
+      // so the stored pull request title is the best evidence of what it names.
+      const rows = this.db
+        .prepare(
+          `SELECT l.id, l.sequence_id, p.title, m.plane_project_identifier AS identifier
+             FROM pr_links l
+             JOIN pull_requests p ON p.repo_id = l.repo_id AND p.number = l.number
+             JOIN mappings m ON m.repo_id = l.repo_id`
+        )
+        .all() as Row[];
+      const update = this.db.prepare("UPDATE pr_links SET named = 1 WHERE id = ?");
+      for (const r of rows) {
+        const escaped = String(r.identifier).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = new RegExp(`(?<![A-Za-z0-9])${escaped}-0*${Number(r.sequence_id)}(?![A-Za-z0-9])`, "i");
+        if (pattern.test(String(r.title))) update.run(Number(r.id));
+      }
+    }
   }
 
   private ts(): string {
@@ -684,7 +715,8 @@ export class Store {
 
   /**
    * How many other pull requests that are still in progress (draft or open)
-   * link the same work item. Used so that merging one of two pull requests
+   * name the same work item in their branch or title. A pull request that only
+   * mentions it in the description does not hold it back. Used so that merging one of two pull requests
    * does not mark the work item as done.
    */
   countOtherActivePullRequests(planeIssueId: string, repoId: number, number: number): number {
@@ -692,7 +724,7 @@ export class Store {
       .prepare(
         `SELECT count(*) AS n FROM pr_links l
          JOIN pull_requests p ON p.repo_id = l.repo_id AND p.number = l.number
-         WHERE l.plane_issue_id = ? AND l.dismissed = 0 AND p.state IN ('draft', 'open')
+         WHERE l.plane_issue_id = ? AND l.dismissed = 0 AND l.named = 1 AND p.state IN ('draft', 'open')
            AND NOT (l.repo_id = ? AND l.number = ?)`
       )
       .get(planeIssueId, repoId, number) as Row;
@@ -840,17 +872,18 @@ export class Store {
       planeLinkId: String(r.plane_link_id),
       linkTitle: String(r.link_title),
       dismissed: Number(r.dismissed) === 1,
+      named: Number(r.named) === 1,
     }));
   }
 
   savePrLink(link: Omit<PrLink, "id" | "dismissed">): void {
     this.db
       .prepare(
-        `INSERT INTO pr_links (repo_id, number, sequence_id, plane_project_id, plane_issue_id, plane_link_id, link_title, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO pr_links (repo_id, number, sequence_id, plane_project_id, plane_issue_id, plane_link_id, link_title, named, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, number, sequence_id) DO UPDATE SET plane_project_id = excluded.plane_project_id,
            plane_issue_id = excluded.plane_issue_id, plane_link_id = excluded.plane_link_id,
-           link_title = excluded.link_title, dismissed = 0`
+           link_title = excluded.link_title, named = excluded.named, dismissed = 0`
       )
       .run(
         link.repoId,
@@ -860,8 +893,13 @@ export class Store {
         link.planeIssueId,
         link.planeLinkId,
         link.linkTitle,
+        link.named ? 1 : 0,
         this.ts()
       );
+  }
+
+  setPrLinkNamed(id: number, named: boolean): void {
+    this.db.prepare("UPDATE pr_links SET named = ? WHERE id = ?").run(named ? 1 : 0, id);
   }
 
   setPrLinkTitle(id: number, title: string): void {

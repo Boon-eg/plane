@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { loadConfig } from "../src/config.ts";
@@ -180,4 +181,67 @@ test("plane client: lists projects and explains a rejected token", async () => {
   await assert.rejects(bad.listProjects(), /token was rejected/);
   const none = new PlaneClient(makeConfig({ PLANE_API_TOKEN: "" }), makeFetch(world));
   assert.equal(none.configured, false);
+});
+
+test("store: links made before the 'named' column are backfilled from the pull request title", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pgi-"));
+  const path = join(dir, "t.db");
+  const store = new Store(path, KEY);
+  store.upsertInstallation({
+    installationId: 1,
+    accountLogin: "acme",
+    accountType: "Organization",
+    repositorySelection: "selected",
+    status: "active",
+    verifiedByLogin: "octo",
+  });
+  store.grantRepository({ repoId: 11, installationId: 1, fullName: "acme/api", private: true });
+  store.saveMapping({
+    repoId: 11,
+    planeProjectId: "p-1",
+    planeProjectName: "Boon",
+    planeProjectIdentifier: "BOON",
+    prLinking: true,
+    stateAutomation: true,
+    issueSync: false,
+  });
+  store.upsertPullRequest({
+    repoId: 11,
+    number: 7,
+    title: "Fix login (boon-12)",
+    state: "open",
+    htmlUrl: "https://github.com/acme/api/pull/7",
+    remoteUpdatedAt: "2026-12-12T10:00:00Z",
+  });
+  for (const sequenceId of [12, 1, 13]) {
+    store.savePrLink({
+      repoId: 11,
+      number: 7,
+      sequenceId,
+      planeProjectId: "p-1",
+      planeIssueId: `wi-${sequenceId}`,
+      planeLinkId: `l-${sequenceId}`,
+      linkTitle: "t",
+      named: true,
+    });
+  }
+  store.close();
+  // Turn the file back into the previous schema, as a deployed database would be.
+  const raw = new DatabaseSync(path);
+  raw.exec("ALTER TABLE pr_links DROP COLUMN named");
+  raw.close();
+
+  const reopened = new Store(path, KEY);
+  const named = reopened.listPrLinks(11, 7).map((l) => [l.sequenceId, l.named]);
+  assert.deepEqual(named, [
+    [1, false],
+    [12, true],
+    [13, false],
+  ]);
+  reopened.close();
+  // Opening it again leaves the values alone.
+  assert.deepEqual(
+    new Store(path, KEY).listPrLinks(11, 7).map((l) => l.named),
+    [false, true, false]
+  );
 });

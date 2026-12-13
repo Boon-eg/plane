@@ -104,9 +104,41 @@ test("state rules: editing a pull request does not overrule a person who moved t
 test("state rules: a work item named later gets the rule for the pull request's current state", async () => {
   const { h } = await withRules();
   await prEvent(h, "opened", rawPr());
-  const edited = await prEvent(h, "edited", rawPr({ body: "Also BOON-13" }));
-  assert.deepEqual(await edited.json(), { outcome: "1 linked, 1 moved" });
+  const edited = await prEvent(h, "edited", rawPr({ title: "Fix login (BOON-13)" }));
+  assert.deepEqual(await edited.json(), { outcome: "1 linked, 1 updated, 1 moved" });
   assert.equal(stateOf(h, "BOON-13"), "s-progress");
+});
+
+test("state rules: a work item only mentioned in the description is linked but never moved", async () => {
+  const { h } = await withRules();
+  const mentions = { body: "BOON-13 must add the token before release." };
+  const opened = await prEvent(h, "opened", rawPr(mentions));
+  assert.deepEqual(await opened.json(), { outcome: "2 linked, 1 moved" });
+  assert.equal(stateOf(h, "BOON-12"), "s-progress", "named in the branch");
+  assert.equal(stateOf(h, "BOON-13"), "s-todo", "only mentioned");
+  assert.equal((h.world.links.get("wi-13") ?? []).length, 1, "the mention is still linked");
+
+  await prEvent(h, "closed", rawPr({ ...mentions, state: "closed", merged: true }));
+  assert.equal(stateOf(h, "BOON-12"), "s-done");
+  assert.equal(stateOf(h, "BOON-13"), "s-todo", "merging does not finish a work item it only mentions");
+});
+
+test("state rules: a work item mentioned in the description and later put in the title is moved then", async () => {
+  const { h } = await withRules();
+  await prEvent(h, "opened", rawPr({ body: "Also BOON-13" }));
+  assert.equal(stateOf(h, "BOON-13"), "s-todo");
+  const edited = await prEvent(h, "edited", rawPr({ title: "Fix login (BOON-13)", body: "Also BOON-13" }));
+  assert.deepEqual(await edited.json(), { outcome: "2 updated, 1 moved" });
+  assert.equal(stateOf(h, "BOON-13"), "s-progress");
+});
+
+test("state rules: an open pull request that only mentions a work item does not hold back its merge", async () => {
+  const { h } = await withRules();
+  const other = { number: 8, html_url: `${PR_URL}8`, head: { ref: "boon-13-other" }, body: "Follows BOON-12." };
+  await prEvent(h, "opened", rawPr());
+  await prEvent(h, "opened", rawPr(other));
+  await prEvent(h, "closed", rawPr({ state: "closed", merged: true }));
+  assert.equal(stateOf(h, "BOON-12"), "s-done");
 });
 
 test("state rules: a finished work item is never reopened or re-closed", async () => {

@@ -128,6 +128,9 @@ review, merged, closed without merging. Each can be "Do not move".
   and open, its first "completed" state for merged) but they are only suggestions until saved.
 - **Rules fire on a change of pull request state**, and for a work item the pull request starts naming. They do not
   fire on every edit, so a work item moved by hand is not pulled back by a later change to the description.
+- **Only work items named in the branch or title move.** A work item mentioned only in the description (for example
+  "BOON-84 must add the token") is linked but stays where it is, and it does not hold back another pull request's
+  merge. Putting it in the title later moves it.
 - **A work item that is completed or cancelled is left alone.**
 - **Several pull requests for one work item:** the merged and closed rules wait until no other pull request naming it
   is still draft or open.

@@ -88,6 +88,10 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
   const stateChanged = store.getPullRequest(mapping.repoId, pr.number)?.state !== pr.state;
   const toMove: Array<{ sequenceId: number; issueId: string }> = [];
   const wanted = extractReferences([pr.headRef, pr.title, pr.body], mapping.planeProjectIdentifier);
+  // State rules move only the work items the pull request is about: those in
+  // its branch or title. Work items it merely mentions in the description
+  // ("BOON-84 must add the token") are linked but left where they are.
+  const named = new Set(extractReferences([pr.headRef, pr.title], mapping.planeProjectIdentifier));
   const title = linkTitle(mapping.repoFullName, pr);
   const existing = store.listPrLinks(mapping.repoId, pr.number);
 
@@ -104,12 +108,17 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
   for (const sequenceId of wanted) {
     const link = existing.find((l) => l.sequenceId === sequenceId);
     if (link) {
-      if (link.dismissed || link.linkTitle === title) continue;
+      if (link.dismissed) continue;
+      const becameNamed = named.has(sequenceId) && !link.named;
+      if (link.named !== named.has(sequenceId)) store.setPrLinkNamed(link.id, named.has(sequenceId));
+      // A work item the pull request starts naming gets the rule for its current state.
+      if (becameNamed) toMove.push({ sequenceId, issueId: link.planeIssueId });
+      if (link.linkTitle === title) continue;
       const stillThere = await plane.updateLinkTitle(link.planeProjectId, link.planeIssueId, link.planeLinkId, title);
       if (stillThere) {
         store.setPrLinkTitle(link.id, title);
         result.updated++;
-        if (stateChanged) toMove.push({ sequenceId, issueId: link.planeIssueId });
+        if (stateChanged && named.has(sequenceId) && !becameNamed) toMove.push({ sequenceId, issueId: link.planeIssueId });
       } else {
         // Someone deleted the link in Plane. Respect that and do not recreate it.
         store.dismissPrLink(link.id);
@@ -146,8 +155,9 @@ async function syncNow(store: Store, plane: PlaneClient, mapping: Mapping, pr: G
       planeIssueId: item.id,
       planeLinkId,
       linkTitle: title,
+      named: named.has(sequenceId),
     });
-    toMove.push({ sequenceId, issueId: item.id });
+    if (named.has(sequenceId)) toMove.push({ sequenceId, issueId: item.id });
   }
 
   for (const target of toMove) {
